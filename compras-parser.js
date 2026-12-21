@@ -313,14 +313,22 @@ export async function pdfAImagenes(datos, opciones){
 var GEMINI = 'https://generativelanguage.googleapis.com/v1beta/';
 // Envía la clave en el encabezado x-goog-api-key (sirve para claves AIza… y las nuevas AQ.…);
 // si Google la rechaza así, reintenta con ?key= en la dirección.
-async function pedirGemini(ruta, clave, opciones){
+// ms: tiempo máximo de espera. Si Google no contesta a tiempo se corta (antes podía quedarse colgado para siempre).
+async function conLimite(url, opciones, ms){
+  var ctl = new AbortController();
+  var t = setTimeout(function(){ ctl.abort(); }, ms || 60000);
+  try{ return await fetch(url, Object.assign({}, opciones, { signal: ctl.signal })); }
+  catch(e){ if(ctl.signal.aborted) throw { code:'gemini', status:408, message:'Google no respondió en ' + Math.round((ms || 60000) / 1000) + ' segundos' }; throw e; }
+  finally{ clearTimeout(t); }
+}
+async function pedirGemini(ruta, clave, opciones, ms){
   opciones = opciones || {};
   var hdr = Object.assign({}, opciones.headers || {}, { 'x-goog-api-key': clave });
   var r = null;
-  try{ r = await fetch(GEMINI + ruta, Object.assign({}, opciones, { headers: hdr })); }catch(e){ r = null; }
+  try{ r = await conLimite(GEMINI + ruta, Object.assign({}, opciones, { headers: hdr }), ms); }catch(e){ if(e && e.status === 408) throw e; r = null; }
   if(r && (r.ok || [400, 401, 403].indexOf(r.status) === -1)) return r;
   var r2 = null;
-  try{ r2 = await fetch(GEMINI + ruta + (ruta.indexOf('?') > -1 ? '&' : '?') + 'key=' + encodeURIComponent(clave), opciones); }catch(e){ r2 = null; }
+  try{ r2 = await conLimite(GEMINI + ruta + (ruta.indexOf('?') > -1 ? '&' : '?') + 'key=' + encodeURIComponent(clave), opciones, ms); }catch(e){ if(e && e.status === 408) throw e; r2 = null; }
   if(r2 && (r2.ok || !r)) return r2;
   if(r) return r;
   throw { code:'gemini', message:'No hay conexión con Google. Revisa tu internet.' };
@@ -335,7 +343,7 @@ export function familiaModelo(m){ return versionModelo(m) + (/lite/i.test(m) ? '
 // Todos los modelos Flash útiles, del mejor al menos preferido.
 // Se excluyen los alias «latest»: apuntan al modelo más nuevo, que suele ser el más saturado.
 export async function listarModelosGemini(clave){
-  var r = await pedirGemini('models?pageSize=200', clave);
+  var r = await pedirGemini('models?pageSize=200', clave, null, 20000);
   var j = await r.json().catch(function(){ return {}; });
   if(!r.ok) throw { code:'gemini', status:r.status, message:(j.error && j.error.message) || ('Error ' + r.status) };
   var modelos = (j.models || []).filter(function(m){
@@ -357,8 +365,8 @@ export async function listarModelosGemini(clave){
 export async function probarModeloGemini(clave, modelo){
   var r = await pedirGemini('models/' + encodeURIComponent(modelo) + ':generateContent', clave, {
     method:'POST', headers:{ 'Content-Type':'application/json' },
-    body: JSON.stringify({ contents:[{ role:'user', parts:[{ text:'Responde solo: OK' }] }], generationConfig:{ maxOutputTokens: 5, temperature: 0 } })
-  });
+    body: JSON.stringify({ contents:[{ role:'user', parts:[{ text:'Responde solo: OK' }] }] })
+  }, 25000).catch(function(e){ return { ok:false, status:e.status || 0, json:function(){ return Promise.resolve({ error:{ message:e.message } }); } }; });
   if(r.ok) return null;
   var j = await r.json().catch(function(){ return {}; });
   return { code:'gemini', status:r.status, message:(j.error && j.error.message) || ('Error ' + r.status), modelo:modelo };
@@ -403,11 +411,11 @@ export async function leerFacturaConIA(datos, mime, clave, modelo){
   var bytes = datos instanceof Uint8Array ? datos : new Uint8Array(datos);
   var cuerpo = {
     contents: [{ role:'user', parts: [ { text: PROMPT_FACTURA }, { inline_data: { mime_type: mime, data: aBase64(bytes) } } ] }],
-    generationConfig: { temperature: 0, responseMimeType: 'application/json' }
+    generationConfig: { responseMimeType: 'application/json' }
   };
   var r = await pedirGemini('models/' + encodeURIComponent(modelo) + ':generateContent', clave, {
     method:'POST', headers:{ 'Content-Type':'application/json' }, body: JSON.stringify(cuerpo)
-  });
+  }, (typeof window !== 'undefined' && window.__limiteGemini) || 90000);
   var j = await r.json().catch(function(){ return {}; });
   if(!r.ok) throw { code:'gemini', status:r.status, message:(j.error && j.error.message) || ('Error ' + r.status) };
   var texto = (((j.candidates || [])[0] || {}).content || {}).parts;

@@ -1866,15 +1866,40 @@ setPersistence(fbAuth, browserLocalPersistence).catch(function(){});
   // Lee una foto o PDF escaneado con Gemini; elige el modelo la primera vez y lo recuerda
   // Lee con Gemini: siempre empieza con el modelo predeterminado (gemini-3.6-flash).
   // Si ese no responde, busca otro que sí responda solo para esta factura.
+  // Explica en pocas palabras por qué falló un modelo (para mostrarlo en pantalla)
+  function motivoGemini(e){
+    if(!e) return 'error';
+    if(e.status===408) return 'no respondió a tiempo';
+    if(e.status===429) return /limit:\s*0|free_tier/i.test(e.message||'') ? 'sin cupo gratis para este modelo' : 'cupo agotado por ahora';
+    if(e.status===404) return 'ya no existe';
+    if(e.status===503 || e.status===500 || /high demand|overloaded/i.test(e.message||'')) return 'saturado';
+    return 'error '+(e.status||'')+' '+String(e.message||'').slice(0,80);
+  }
+  // Lee con Gemini: empieza con el modelo predeterminado (gemini-3.6-flash). Si falla o no contesta a tiempo,
+  // prueba con hasta 2 modelos Flash más, leyendo la factura directamente, y dice en pantalla qué pasó con cada uno.
   async function leerConIA(bytes, mime){
     var ia = state.ia || {};
-    var falla = function(e){ return e && e.code==='gemini' && (e.status===503 || e.status===500 || e.status===429 || e.status===404 || /high demand|overloaded|unavailable/i.test(e.message||'')); };
-    try{ return await leerFacturaConIA(bytes, mime, ia.clave, MODELO_PREFERIDO); }
-    catch(e){ if(!falla(e)) throw e; }
-    if(state.modal){ state.modal.reintento = MODELO_PREFERIDO+' no responde ahora; probando otro modelo de Gemini…'; render(); }
-    var otro = await elegirModeloGemini(ia.clave, [familiaModelo(MODELO_PREFERIDO)]);
-    if(state.modal){ state.modal.reintento = 'Leyendo con '+otro+'…'; render(); }
-    return await leerFacturaConIA(bytes, mime, ia.clave, otro);
+    var falla = function(e){ return e && e.code==='gemini' && ([500, 502, 503, 504, 429, 404, 408].indexOf(e.status) > -1 || /high demand|overloaded|unavailable|quota|exhausted/i.test(e.message||'')); };
+    var aviso = function(t){ if(state.modal){ state.modal.reintento = t; render(); } };
+    var notas = [];
+    var probar = async function(m){
+      aviso((notas.length ? notas.join(' · ')+'. ' : '')+'Leyendo con '+m+'…');
+      try{ return await leerFacturaConIA(bytes, mime, ia.clave, m); }
+      catch(e){ console.warn('Gemini', m, e); if(!falla(e)) throw e; notas.push(m+': '+motivoGemini(e)); return null; }
+    };
+    var res = await probar(MODELO_PREFERIDO);
+    if(res) return res;
+    var lista = [];
+    try{ lista = await listarModelosGemini(ia.clave); }catch(eL){}
+    var vistas = {}; vistas[familiaModelo(MODELO_PREFERIDO)] = 1;
+    for(var i = 0; i < lista.length && Object.keys(vistas).length < 3; i++){
+      var fam = familiaModelo(lista[i]);
+      if(vistas[fam]) continue;
+      vistas[fam] = 1;
+      res = await probar(lista[i]);
+      if(res) return res;
+    }
+    throw { code:'gemini', status:0, message:'ningún modelo de Gemini pudo leerla ('+notas.join(' · ')+'). Intenta de nuevo en unos minutos.' };
   }
   async function pegarDesdePortapapeles(){
     try{
