@@ -415,7 +415,7 @@ export async function leerFacturaConIA(datos, mime, clave, modelo){
   };
   var r = await pedirGemini('models/' + encodeURIComponent(modelo) + ':generateContent', clave, {
     method:'POST', headers:{ 'Content-Type':'application/json' }, body: JSON.stringify(cuerpo)
-  }, (typeof window !== 'undefined' && window.__limiteGemini) || 90000);
+  }, (typeof window !== 'undefined' && window.__limiteGemini) || 60000);
   var j = await r.json().catch(function(){ return {}; });
   if(!r.ok) throw { code:'gemini', status:r.status, message:(j.error && j.error.message) || ('Error ' + r.status) };
   var texto = (((j.candidates || [])[0] || {}).content || {}).parts;

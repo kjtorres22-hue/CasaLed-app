@@ -1876,7 +1876,8 @@ setPersistence(fbAuth, browserLocalPersistence).catch(function(){});
     return 'error '+(e.status||'')+' '+String(e.message||'').slice(0,80);
   }
   // Lee con Gemini: empieza con el modelo predeterminado (gemini-3.6-flash). Si falla o no contesta a tiempo,
-  // prueba con hasta 2 modelos Flash más, leyendo la factura directamente, y dice en pantalla qué pasó con cada uno.
+  // pasa primero a los modelos «Lite» (en el plan gratis son los que casi siempre tienen cupo) y luego a los demás.
+  // Prueba hasta 4 modelos, leyendo la factura directamente, y dice en pantalla qué pasó con cada uno.
   async function leerConIA(bytes, mime){
     var ia = state.ia || {};
     var falla = function(e){ return e && e.code==='gemini' && ([500, 502, 503, 504, 429, 404, 408].indexOf(e.status) > -1 || /high demand|overloaded|unavailable|quota|exhausted/i.test(e.message||'')); };
@@ -1887,19 +1888,24 @@ setPersistence(fbAuth, browserLocalPersistence).catch(function(){});
       try{ return await leerFacturaConIA(bytes, mime, ia.clave, m); }
       catch(e){ console.warn('Gemini', m, e); if(!falla(e)) throw e; notas.push(m+': '+motivoGemini(e)); return null; }
     };
+    // 3.7 y 3.8 son el mismo modelo (Google manda las peticiones de 3.7 al 3.8)
+    var fam = function(m){ var f = familiaModelo(m); return f === '3.7' ? '3.8' : f; };
     var res = await probar(MODELO_PREFERIDO);
     if(res) return res;
     var lista = [];
     try{ lista = await listarModelosGemini(ia.clave); }catch(eL){}
-    var vistas = {}; vistas[familiaModelo(MODELO_PREFERIDO)] = 1;
-    for(var i = 0; i < lista.length && Object.keys(vistas).length < 3; i++){
-      var fam = familiaModelo(lista[i]);
-      if(vistas[fam]) continue;
-      vistas[fam] = 1;
-      res = await probar(lista[i]);
+    var lite = lista.filter(function(m){ return /lite/i.test(m); });
+    var otros = lista.filter(function(m){ return !/lite/i.test(m); });
+    var orden = lite.concat(otros);
+    var vistas = {}; vistas[fam(MODELO_PREFERIDO)] = 1;
+    for(var i = 0; i < orden.length && Object.keys(vistas).length < 4; i++){
+      var f = fam(orden[i]);
+      if(vistas[f]) continue;
+      vistas[f] = 1;
+      res = await probar(orden[i]);
       if(res) return res;
     }
-    throw { code:'gemini', status:0, message:'ningún modelo de Gemini pudo leerla ('+notas.join(' · ')+'). Intenta de nuevo en unos minutos.' };
+    throw { code:'gemini', status:0, message:'ningún modelo de Gemini pudo leerla ('+notas.join(' · ')+'). Google tiene sus servidores gratuitos saturados; intenta de nuevo en unos minutos.' };
   }
   async function pegarDesdePortapapeles(){
     try{
