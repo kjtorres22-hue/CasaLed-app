@@ -420,9 +420,19 @@ export async function leerFacturaConIA(datos, mime, clave, modelo){
   if(!r.ok) throw { code:'gemini', status:r.status, message:(j.error && j.error.message) || ('Error ' + r.status) };
   var texto = (((j.candidates || [])[0] || {}).content || {}).parts;
   texto = (texto || []).map(function(p){ return p.text || ''; }).join('');
-  var limpio = texto.replace(/^```(?:json)?\s*/i, '').replace(/```\s*$/, '').trim();
-  var obj;
-  try{ obj = JSON.parse(limpio); }catch(e){ throw { code:'gemini', message:'La IA no devolvió datos legibles. Intenta con una foto más clara.' }; }
+  return interpretarRespuestaIA(texto);
+}
+
+// Convierte la respuesta de cualquier IA (texto con un JSON) en las líneas de la factura
+function interpretarRespuestaIA(texto){
+  var limpio = String(texto || '').replace(/^[\s\S]*?```(?:json)?\s*/i, function(m){ return /```/.test(m) ? '' : m; }).replace(/```[\s\S]*$/, '').trim();
+  var obj = null;
+  try{ obj = JSON.parse(limpio); }catch(e){
+    // algunos modelos escriben texto antes o después del JSON: se toma del primer { al último }
+    var a = limpio.indexOf('{'), b = limpio.lastIndexOf('}');
+    if(a > -1 && b > a){ try{ obj = JSON.parse(limpio.slice(a, b + 1)); }catch(e2){ obj = null; } }
+  }
+  if(!obj) throw { code:'gemini', status:422, message:'La IA no devolvió datos legibles' };
   var num = function(v){ if(typeof v === 'number') return v; var n = numeroCO(String(v || '').replace(/[^\d.,]/g, '')); return n == null ? 0 : n; };
   var items = (obj.items || []).map(function(it){
     var q = num(it.cantidad), p = num(it.precio_unitario), t = num(it.subtotal);
@@ -442,4 +452,47 @@ export async function leerFacturaConIA(datos, mime, clave, modelo){
     numero: String(obj.numero || '').trim(), fecha: fecha, total: num(obj.total),
     lineas: items, suma: items.reduce(function(s, l){ return s + l.subtotal; }, 0), porIA: true
   };
+}
+
+// ---------- Respaldo gratis: OpenRouter (modelos ":free" que leen imágenes) ----------
+// Acepta llamadas directas desde el navegador. Con 4-6 facturas al mes sobra su límite gratis (50 al día).
+var OPENROUTER = 'https://openrouter.ai/api/v1/';
+var PREFERENCIA_OR = [/qwen/i, /gemma/i, /nemotron/i, /glm/i, /llama/i, /mistral|pixtral/i, /ling/i];
+function rangoOR(id){ for(var i = 0; i < PREFERENCIA_OR.length; i++){ if(PREFERENCIA_OR[i].test(id)) return i; } return 99; }
+export async function listarModelosOpenRouter(){
+  var r = await conLimite(OPENROUTER + 'models', {}, 20000);
+  var j = await r.json().catch(function(){ return {}; });
+  if(!r.ok) throw { code:'gemini', status:r.status, message:(j.error && j.error.message) || ('Error ' + r.status) };
+  return (j.data || []).filter(function(m){
+    var arch = m.architecture || {};
+    var entra = arch.input_modalities || String(arch.modality || '').split('->')[0].split('+');
+    return /:free$/.test(String(m.id)) && entra.indexOf('image') > -1;
+  }).sort(function(a, b){
+    return (rangoOR(a.id) - rangoOR(b.id)) || ((b.context_length || 0) - (a.context_length || 0));
+  }).map(function(m){ return m.id; });
+}
+// Revisa que la clave sirva (sin gastar solicitudes)
+export async function probarClaveOpenRouter(clave){
+  var r = await conLimite(OPENROUTER + 'key', { headers:{ 'Authorization':'Bearer ' + clave } }, 20000);
+  if(r.status === 404) r = await conLimite(OPENROUTER + 'auth/key', { headers:{ 'Authorization':'Bearer ' + clave } }, 20000);
+  if(r.ok) return true;
+  var j = await r.json().catch(function(){ return {}; });
+  throw { code:'gemini', status:r.status, message:(j.error && j.error.message) || ('Error ' + r.status) };
+}
+// imagenes: lista de dataURL (image/jpeg)
+export async function leerFacturaConOpenRouter(imagenes, clave, modelo){
+  var contenido = [{ type:'text', text: PROMPT_FACTURA }].concat(imagenes.map(function(u){ return { type:'image_url', image_url:{ url:u } }; }));
+  var r = await conLimite(OPENROUTER + 'chat/completions', {
+    method:'POST',
+    headers:{ 'Authorization':'Bearer ' + clave, 'Content-Type':'application/json', 'X-Title':'Casa LED' },
+    body: JSON.stringify({ model:modelo, messages:[{ role:'user', content:contenido }] })
+  }, (typeof window !== 'undefined' && window.__limiteGemini) || 60000);
+  var j = await r.json().catch(function(){ return {}; });
+  if(!r.ok || j.error){
+    var st = r.ok ? Number((j.error && j.error.code) || 502) : r.status;
+    throw { code:'gemini', status:st, message:(j.error && j.error.message) || ('Error ' + r.status) };
+  }
+  var msg = ((j.choices || [])[0] || {}).message || {};
+  var texto = typeof msg.content === 'string' ? msg.content : (msg.content || []).map(function(p){ return p.text || ''; }).join('');
+  return interpretarRespuestaIA(texto);
 }

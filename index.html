@@ -283,7 +283,8 @@
 <script type="module">
 import { firebaseConfig, OWNER_EMAIL, USE_EMULATORS } from './firebase-config.js';
 import { generarFacturaPDF, generarSoporteDIAN, generarPedidoPDF, TITULO_DOC } from './factura-pdf.js';
-import { leerPDF, textoAPaginas, parsearFactura, leerRUT, pdfAImagenes, leerFacturaConIA, elegirModeloGemini, listarModelosGemini, familiaModelo, MODELO_PREFERIDO } from './compras-parser.js';
+import { leerPDF, textoAPaginas, parsearFactura, leerRUT, pdfAImagenes, leerFacturaConIA, elegirModeloGemini, listarModelosGemini, familiaModelo, MODELO_PREFERIDO,
+    listarModelosOpenRouter, probarClaveOpenRouter, leerFacturaConOpenRouter } from './compras-parser.js';
 import { initializeApp } from 'https://www.gstatic.com/firebasejs/10.14.1/firebase-app.js';
 import {
   getAuth, onAuthStateChanged, signInWithEmailAndPassword, createUserWithEmailAndPassword,
@@ -343,7 +344,7 @@ setPersistence(fbAuth, browserLocalPersistence).catch(function(){});
     editandoVenta: null
   };
   var unsub = [];
-  var ADMIN_ACTIONS = ['abrir-nuevo-producto','abrir-editar-producto','abrir-entrada','eliminar-producto','guardar-empresa','trigger-bulk-fotos','mover-arriba','mover-abajo','toggle-reordenar','cambiar-rol','importar-datos','crear-ruta','eliminar-ruta','guardar-numeracion','editar-factura','eliminar-factura','editar-gasto','abrir-incluir-facturas','incluir-facturas','exportar-ventas','exportar-compras','nueva-compra','editar-compra','adjuntar-compra','ver-compra','guardar-compra','eliminar-compra','agregar-factura-compra','pegar-compra-portapapeles','elegir-archivo-compra','aplicar-compra','compra-solo-archivar','leer-rut','marcar-pagado','abrir-cobros','abrir-pedido','cerrar-pedido','limpiar-pedido','generar-pedido','eliminar-encargo','abrir-valor-inventario','exportar-valor-inventario','abrir-ajuste','guardar-ajuste','guardar-clave-ia','quitar-clave-ia','pd-ruta','pd-sugerir','ver-proveedor','editar-proveedor','guardar-proveedor','pedido-proveedor','leer-compra-ia','pedir-faltantes','eliminar-cotizacion'];
+  var ADMIN_ACTIONS = ['abrir-nuevo-producto','abrir-editar-producto','abrir-entrada','eliminar-producto','guardar-empresa','trigger-bulk-fotos','mover-arriba','mover-abajo','toggle-reordenar','cambiar-rol','importar-datos','crear-ruta','eliminar-ruta','guardar-numeracion','editar-factura','eliminar-factura','editar-gasto','abrir-incluir-facturas','incluir-facturas','exportar-ventas','exportar-compras','nueva-compra','editar-compra','adjuntar-compra','ver-compra','guardar-compra','eliminar-compra','agregar-factura-compra','pegar-compra-portapapeles','elegir-archivo-compra','aplicar-compra','compra-solo-archivar','leer-rut','marcar-pagado','abrir-cobros','abrir-pedido','cerrar-pedido','limpiar-pedido','generar-pedido','eliminar-encargo','abrir-valor-inventario','exportar-valor-inventario','abrir-ajuste','guardar-ajuste','guardar-clave-ia','quitar-clave-ia','guardar-clave-or','quitar-clave-or','pd-ruta','pd-sugerir','ver-proveedor','editar-proveedor','guardar-proveedor','pedido-proveedor','leer-compra-ia','pedir-faltantes','eliminar-cotizacion'];
   var sampleApi = null; // el análisis con IA solo existía dentro de Claude
 
   function mensajeError(err){
@@ -466,7 +467,8 @@ setPersistence(fbAuth, browserLocalPersistence).catch(function(){});
   function toast(msg){
     state.toastMsg = msg;
     render();
-    setTimeout(function(){ state.toastMsg = null; render(); }, 2200);
+    // al quitar el aviso no se borra lo que la persona esté escribiendo en ese momento
+    setTimeout(function(){ if(state.toastMsg !== msg) return; state.toastMsg = null; render({preservar:true}); }, 2200);
   }
   function productoById(id){ return state.productos.find(function(p){return p.id===id;}); }
   function claveItem(it){ return it.productoId + (it.color ? '|'+it.color : ''); }
@@ -1821,7 +1823,7 @@ setPersistence(fbAuth, browserLocalPersistence).catch(function(){});
     state.modal.leyendo = true; state.modal.error = ''; render();
     try{
       var res, archivo = entrada.file || null, esFoto = false;
-      var claveIA = state.isAdmin && state.ia && state.ia.clave;
+      var claveIA = state.isAdmin && tieneIA();
       if(archivo && (/pdf/i.test(archivo.type) || /\.pdf$/i.test(archivo.name||''))){
         var bufPdf = await archivo.arrayBuffer();
         res = parsearFactura(await leerPDF(bufPdf.slice(0)));
@@ -1851,7 +1853,7 @@ setPersistence(fbAuth, browserLocalPersistence).catch(function(){});
         type:'revisar-compra', archivo: entrada.compra ? null : archivo, esFoto:esFoto, duplicada:dup, fija: !!entrada.compra,
         cab:{ proveedor:res.proveedor || (dup&&dup.proveedor) || '', numero:res.numero || (entrada.compra && entrada.compra.numero) || '', fecha:res.fecha||fechaLocalISO(todayISO()), total:res.total||res.suma||0,
           datos: Object.assign({ nit:'', telefono:'', direccion:'', ciudad:'', correo:'' }, (dup && dup.proveedorDatos) || {}, res.proveedorDatos || {}) },
-        porIA: !!res.porIA,
+        porIA: !!res.porIA, modeloIA: res.modeloIA || '',
         suma:res.suma, lineas:lineas, actualizarCostos: lineas.length>0, sumarStock: lineas.length>0 && (!dup || sinSumar(dup))
       };
       render();
@@ -1875,37 +1877,81 @@ setPersistence(fbAuth, browserLocalPersistence).catch(function(){});
     if(e.status===503 || e.status===500 || /high demand|overloaded/i.test(e.message||'')) return 'saturado';
     return 'error '+(e.status||'')+' '+String(e.message||'').slice(0,80);
   }
-  // Lee con Gemini: empieza con el modelo predeterminado (gemini-3.6-flash). Si falla o no contesta a tiempo,
-  // pasa primero a los modelos «Lite» (en el plan gratis son los que casi siempre tienen cupo) y luego a los demás.
-  // Prueba hasta 4 modelos, leyendo la factura directamente, y dice en pantalla qué pasó con cada uno.
+  function tieneIA(){ return !!(state.ia && (state.ia.clave || state.ia.claveOR)); }
+  // Lee la factura con IA probando varios servicios en cadena (Gemini y OpenRouter, ambos gratis).
+  // Aprende solo: empieza por el modelo que funcionó la última vez; si ese falla o no contesta en 60 s,
+  // alterna entre Gemini y OpenRouter (infraestructuras distintas) hasta 6 intentos, y dice en pantalla qué pasó con cada uno.
   async function leerConIA(bytes, mime){
     var ia = state.ia || {};
-    var falla = function(e){ return e && e.code==='gemini' && ([500, 502, 503, 504, 429, 404, 408].indexOf(e.status) > -1 || /high demand|overloaded|unavailable|quota|exhausted/i.test(e.message||'')); };
+    var falla = function(e){ return e && e.code==='gemini' && ([500, 502, 503, 504, 429, 404, 408, 422, 402].indexOf(e.status) > -1 || /high demand|overloaded|unavailable|quota|exhausted|rate.?limit|no endpoints|provider/i.test(e.message||'')); };
     var aviso = function(t){ if(state.modal){ state.modal.reintento = t; render(); } };
-    var notas = [];
-    var probar = async function(m){
-      aviso((notas.length ? notas.join(' · ')+'. ' : '')+'Leyendo con '+m+'…');
-      try{ return await leerFacturaConIA(bytes, mime, ia.clave, m); }
-      catch(e){ console.warn('Gemini', m, e); if(!falla(e)) throw e; notas.push(m+': '+motivoGemini(e)); return null; }
+    var notas = [], intentados = {};
+    var imagenesOR = null;
+    var imagenes = async function(){
+      if(imagenesOR) return imagenesOR;
+      if(/pdf/i.test(mime)){ var pags = await pdfAImagenes(bytes, { escala:1.6 }); imagenesOR = pags.slice(0, 3); }
+      else { imagenesOR = ['data:'+mime+';base64,'+bytesABase64(bytes)]; }
+      return imagenesOR;
     };
-    // 3.7 y 3.8 son el mismo modelo (Google manda las peticiones de 3.7 al 3.8)
-    var fam = function(m){ var f = familiaModelo(m); return f === '3.7' ? '3.8' : f; };
-    var res = await probar(MODELO_PREFERIDO);
-    if(res) return res;
-    var lista = [];
-    try{ lista = await listarModelosGemini(ia.clave); }catch(eL){}
-    var lite = lista.filter(function(m){ return /lite/i.test(m); });
-    var otros = lista.filter(function(m){ return !/lite/i.test(m); });
-    var orden = lite.concat(otros);
-    var vistas = {}; vistas[fam(MODELO_PREFERIDO)] = 1;
-    for(var i = 0; i < orden.length && Object.keys(vistas).length < 4; i++){
-      var f = fam(orden[i]);
-      if(vistas[f]) continue;
-      vistas[f] = 1;
-      res = await probar(orden[i]);
-      if(res) return res;
+    var anotar = function(c, ok){
+      var hoy = todayISO(), st = Object.assign({}, (ia.stats||{})[c.id] || {});
+      if(ok){ st.ok = (st.ok||0) + 1; st.ultimoOk = hoy; } else { st.fallos = (st.fallos||0) + 1; st.ultimoFallo = hoy; }
+      var cambio = { stats:{} }; cambio.stats[c.id] = st;
+      if(ok) cambio.mejor = { id:c.id, prov:c.prov, modelo:c.modelo, fecha:hoy };
+      state.ia = Object.assign({}, state.ia, cambio, { stats:Object.assign({}, (state.ia||{}).stats, cambio.stats) });
+      enSegundoPlano(setDoc(doc(fs, 'privado/ia'), cambio, { merge:true }));
+    };
+    var probar = async function(c){
+      if(intentados[c.id]) return null;
+      intentados[c.id] = 1;
+      aviso((notas.length ? notas.join(' · ')+'. ' : '')+'Leyendo con '+c.modelo+'…');
+      try{
+        var res = c.prov==='gemini' ? await leerFacturaConIA(bytes, mime, ia.clave, c.modelo) : await leerFacturaConOpenRouter(await imagenes(), ia.claveOR, c.modelo);
+        if(!res.lineas.length && !res.proveedor) throw { code:'gemini', status:422, message:'no encontró productos' };
+        anotar(c, true);
+        res.modeloIA = c.modelo;
+        return res;
+      }catch(e){
+        console.warn('IA', c.modelo, e);
+        if(!falla(e)) throw e;
+        anotar(c, false);
+        notas.push(c.modelo.replace(/:free$/,'')+': '+motivoGemini(e));
+        return null;
+      }
+    };
+    // 1) el que funcionó la última vez (si fue en los últimos 30 días)
+    var m = ia.mejor;
+    if(m && m.id && m.fecha && (Date.now() - new Date(m.fecha).getTime()) < 30*86400000 && (m.prov==='gemini' ? ia.clave : ia.claveOR)){
+      var r0 = await probar({ id:m.id, prov:m.prov, modelo:m.modelo }); if(r0) return r0;
     }
-    throw { code:'gemini', status:0, message:'ningún modelo de Gemini pudo leerla ('+notas.join(' · ')+'). Google tiene sus servidores gratuitos saturados; intenta de nuevo en unos minutos.' };
+    // 2) lista de candidatos, alternando servicios
+    var gem = [], orl = [];
+    if(ia.clave){
+      gem.push(MODELO_PREFERIDO);
+      try{
+        var lg = await listarModelosGemini(ia.clave);
+        var fam = function(x){ var f = familiaModelo(x); return f === '3.7' ? '3.8' : f; };
+        var vistas = {}; vistas[fam(MODELO_PREFERIDO)] = 1;
+        lg.filter(function(x){ return /lite/i.test(x); }).concat(lg.filter(function(x){ return !/lite/i.test(x); })).forEach(function(x){
+          var f = fam(x); if(!vistas[f]){ vistas[f] = 1; gem.push(x); }
+        });
+      }catch(eG){}
+    }
+    if(ia.claveOR){ try{ orl = (await listarModelosOpenRouter()).slice(0, 4); }catch(eO){} }
+    var cola = [];
+    for(var i = 0; i < Math.max(gem.length, orl.length); i++){
+      if(gem[i]) cola.push({ id:'gemini:'+gem[i], prov:'gemini', modelo:gem[i] });
+      if(orl[i]) cola.push({ id:'openrouter:'+orl[i], prov:'openrouter', modelo:orl[i] });
+    }
+    for(var k = 0; k < cola.length && Object.keys(intentados).length < 6; k++){
+      var rk = await probar(cola[k]); if(rk) return rk;
+    }
+    throw { code:'gemini', status:0, message:'ningún servicio de IA pudo leerla ('+notas.join(' · ')+').'+(ia.claveOR ? '' : ' Activa también el respaldo gratis (OpenRouter) en Historial → Lectura de facturas con IA.')+' Intenta de nuevo en unos minutos.' };
+  }
+  function bytesABase64(bytes){
+    var bin = '', paso = 0x8000;
+    for(var i = 0; i < bytes.length; i += paso){ bin += String.fromCharCode.apply(null, bytes.subarray(i, i + paso)); }
+    return btoa(bin);
   }
   async function pegarDesdePortapapeles(){
     try{
@@ -2006,7 +2052,7 @@ setPersistence(fbAuth, browserLocalPersistence).catch(function(){});
     }
     var datosCompra = { proveedor:String(cab.proveedor).trim(), numero:String(cab.numero||'').trim(), fecha:cab.fecha, total:Number(cab.total)||0,
       proveedorDatos: (function(d){ d = d || {}; return { nit:String(d.nit||'').trim(), telefono:String(d.telefono||'').trim(), direccion:String(d.direccion||'').trim(), ciudad:String(d.ciudad||'').trim(), correo:String(d.correo||'').trim() }; })(cab.datos),
-      leidaConIA: !!m.porIA,
+      leidaConIA: !!m.porIA, modeloIA: m.modeloIA || '',
       items:items, aplicada:{ costos:!!m.actualizarCostos, inventario:!!m.sumarStock, en:todayISO(), por:nombreUsuario() } };
     if(!m.duplicada){ datosCompra.creadoEn = todayISO(); datosCompra.partes = 0; datosCompra.notas = ''; }
     b.set(doc(fs, 'compras/'+cid), datosCompra, {merge:true}); ops++;
@@ -3453,13 +3499,19 @@ setPersistence(fbAuth, browserLocalPersistence).catch(function(){});
       '</div>'+
       (state.isAdmin ? ('<h2 class="section-title">Lectura de facturas con IA</h2>'+
       '<div class="card">'+
+        '<div class="small muted" style="margin-bottom:10px;">La app lee fotos y PDF escaneados de facturas de compra con dos servicios gratis. Si uno está saturado usa el otro, y recuerda cuál funcionó mejor para empezar por ese la próxima vez.</div>'+
+        (state.ia && state.ia.mejor ? '<div class="small" style="margin-bottom:10px;">Última lectura buena: <strong>'+esc(String(state.ia.mejor.modelo||'').replace(/:free$/,''))+'</strong> · '+fmtFecha(state.ia.mejor.fecha)+'</div>' : '')+
+        '<div style="font-weight:700;margin-bottom:6px;">1 · Gemini (Google)</div>'+
         (state.ia && state.ia.clave
-          ? '<div class="small" style="margin-bottom:10px;"><span style="color:var(--green);font-weight:700;">✓ Activa</span> · '+esc(MODELO_PREFERIDO)+' · clave terminada en …'+esc(String(state.ia.clave).slice(-4))+'</div>'+
-            '<button class="btn btn-ghost btn-block" data-action="quitar-clave-ia">Quitar clave</button>'
-          : '<div class="small muted" style="margin-bottom:10px;">Con una clave gratuita de Google AI Studio, la app lee fotos de facturas de compra (y PDF escaneados): productos, cantidades, precios y datos del proveedor.</div>'+
-            '<div class="field"><label>Clave de Gemini (API key)</label><input id="cfg-clave-ia" type="password" autocomplete="off" placeholder="AIza… o AQ.…"></div>'+
-            '<button class="btn btn-primary btn-block" data-action="guardar-clave-ia">Guardar y probar</button>')+
-        '<div class="small muted" style="margin-top:8px;">La clave queda guardada solo para tu cuenta de administrador. En el plan gratis de Google, lo que se envía puede usarse para mejorar sus productos.</div>'+
+          ? '<div class="row between small" style="margin-bottom:12px;"><span><span style="color:var(--green);font-weight:700;">✓ Activa</span> · clave …'+esc(String(state.ia.clave).slice(-4))+'</span><button class="btn btn-sm btn-ghost" data-action="quitar-clave-ia">Quitar</button></div>'
+          : '<div class="field"><label>Clave de Gemini (aistudio.google.com/apikey)</label><input id="cfg-clave-ia" type="password" autocomplete="off" placeholder="AIza… o AQ.…"></div>'+
+            '<button class="btn btn-primary btn-block" style="margin-bottom:12px;" data-action="guardar-clave-ia">Guardar y probar</button>')+
+        '<div style="font-weight:700;margin-bottom:6px;">2 · OpenRouter (respaldo gratis)</div>'+
+        (state.ia && state.ia.claveOR
+          ? '<div class="row between small"><span><span style="color:var(--green);font-weight:700;">✓ Activa</span> · clave …'+esc(String(state.ia.claveOR).slice(-4))+'</span><button class="btn btn-sm btn-ghost" data-action="quitar-clave-or">Quitar</button></div>'
+          : '<div class="field"><label>Clave de OpenRouter (openrouter.ai/keys)</label><input id="cfg-clave-or" type="password" autocomplete="off" placeholder="sk-or-…"></div>'+
+            '<button class="btn btn-primary btn-block" data-action="guardar-clave-or">Guardar y probar</button>')+
+        '<div class="small muted" style="margin-top:10px;">Las claves quedan guardadas solo para tu cuenta de administrador. En los planes gratis, lo que se envía puede usarse para mejorar los modelos.</div>'+
       '</div>') : '');
   }
 
@@ -3747,7 +3799,7 @@ setPersistence(fbAuth, browserLocalPersistence).catch(function(){});
         '<button class="btn btn-primary btn-block" style="margin-top:12px;padding:13px;" data-action="pegar-compra-portapapeles">📋 Pegar lo que copié</button>'+
         '<button class="btn btn-ghost btn-block" style="margin-top:8px;" data-action="elegir-archivo-compra">📎 Elegir archivo (PDF o foto)</button>'+
         '<input id="compra-pegar-input" type="file" accept="application/pdf,image/*,text/plain" style="display:none;">'+
-        (state.ia && state.ia.clave ? '<div class="small muted" style="margin-top:12px;">🤖 Las fotos de facturas las lee la IA (Gemini). Toma la foto derecha y con buena luz.</div>'
+        (tieneIA() ? '<div class="small muted" style="margin-top:12px;">🤖 Las fotos de facturas las lee la IA. Toma la foto derecha y con buena luz.</div>'
           : '<div class="small muted" style="margin-top:12px;">Si es una foto, se guarda en la carpeta pero los productos no se pueden leer. Para que la app lea fotos, activa la lectura con IA en Historial → Lectura de facturas con IA.</div>')+''+
         '<div class="row" style="margin-top:12px;"><button class="btn btn-ghost" style="flex:1" data-action="compra-solo-archivar">Solo archivar (sin productos)</button>'+
         '<button class="btn btn-ghost" data-action="cerrar-modal">Cancelar</button></div>');
@@ -3838,7 +3890,7 @@ setPersistence(fbAuth, browserLocalPersistence).catch(function(){});
         (rm2.duplicada && !sinSumar(rm2.duplicada) ? '<div class="small" style="background:rgba(245,158,11,.12);border:1px solid var(--amber);border-radius:10px;padding:10px;margin-bottom:12px;">Esta factura ya estaba registrada'+
           (rm2.duplicada.aplicada && rm2.duplicada.aplicada.inventario ? ' <strong>y su mercancía ya se sumó al inventario</strong>' : '')+
           '. «Sumar al inventario» quedó apagado para no contar dos veces; los costos sí se pueden actualizar.</div>' : '')+
-        (rm2.porIA ? '<div class="small" style="background:rgba(43,140,255,.10);border:1px solid var(--blue);border-radius:10px;padding:10px;margin-bottom:12px;">🤖 Leída con IA. Revisa cantidades y precios antes de guardar: la IA se puede equivocar.</div>' : '')+
+        (rm2.porIA ? '<div class="small" style="background:rgba(43,140,255,.10);border:1px solid var(--blue);border-radius:10px;padding:10px;margin-bottom:12px;">🤖 Leída con IA'+(rm2.modeloIA?' ('+esc(String(rm2.modeloIA).replace(/:free$/,''))+')':'')+'. Revisa cantidades y precios antes de guardar: la IA se puede equivocar.</div>' : '')+
         (function(){
           var nSub = rm2.lineas.filter(function(l){ var pS = (l.productoId && l.productoId!=='ignorar' && l.productoId!=='nuevo') ? productoById(l.productoId) : null; var a = pS && avisoPrecio(pS, l.color, l.costo, cab.proveedor, rm2.duplicada && rm2.duplicada.id); return a && a.sube; }).length;
           return nSub ? '<div class="small" style="background:rgba(239,68,68,.10);border:1px solid var(--red);border-radius:10px;padding:10px;margin-bottom:12px;">📈 <strong>'+nSub+(nSub===1?' producto subió':' productos subieron')+' de precio</strong> frente a la compra anterior. Revisa si te toca subir tu precio de venta (abajo ves el margen).</div>' : '';
@@ -4274,20 +4326,39 @@ setPersistence(fbAuth, browserLocalPersistence).catch(function(){});
       toast('Probando la clave…');
       try{
         var modeloN = await elegirModeloGemini(claveN);
-        await setDoc(doc(fs, 'privado/ia'), { clave:claveN, modelo:modeloN, guardadaEn:todayISO() });
+        await setDoc(doc(fs, 'privado/ia'), { clave:claveN, modelo:modeloN, guardadaEn:todayISO() }, { merge:true });
         toast('Listo ✓ La IA (' + modeloN + ') ya lee fotos de facturas');
       }catch(eK){
         console.error(eK);
         if(eK && [500, 503, 429].indexOf(eK.status) > -1){
           // la clave sí es válida; solo están ocupados los modelos ahora mismo
-          await setDoc(doc(fs, 'privado/ia'), { clave:claveN, modelo:null, guardadaEn:todayISO() });
+          await setDoc(doc(fs, 'privado/ia'), { clave:claveN, modelo:null, guardadaEn:todayISO() }, { merge:true });
           toast('Clave guardada ✓ Google está ocupado ahora; el modelo se elige al leer la primera factura');
         } else toast('La clave no funcionó: '+((eK && eK.message) || 'revísala'));
       }
     }
     else if(action==='quitar-clave-ia'){
-      if(!confirm('¿Quitar la clave de Gemini? Las fotos de facturas ya no se leerán.')) return;
-      enSegundoPlano(deleteDoc(doc(fs, 'privado/ia'))); state.ia = null; render();
+      if(!confirm('¿Quitar la clave de Gemini?')) return;
+      enSegundoPlano(setDoc(doc(fs, 'privado/ia'), { clave:null, modelo:null }, { merge:true }));
+      state.ia = Object.assign({}, state.ia, { clave:null, modelo:null }); render();
+    }
+    else if(action==='guardar-clave-or'){
+      var claveO = (document.getElementById('cfg-clave-or').value||'').trim();
+      if(!claveO){ toast('Pega la clave de OpenRouter'); return; }
+      toast('Probando la clave…');
+      try{
+        await probarClaveOpenRouter(claveO);
+        var gratisO = [];
+        try{ gratisO = await listarModelosOpenRouter(); }catch(eL){}
+        await setDoc(doc(fs, 'privado/ia'), { claveOR:claveO, guardadaORen:todayISO() }, { merge:true });
+        state.ia = Object.assign({}, state.ia, { claveOR:claveO }); render();
+        toast('Listo ✓ Respaldo activo'+(gratisO.length ? ' ('+gratisO.length+' modelos gratis que leen fotos)' : ''));
+      }catch(eO){ console.error(eO); toast('La clave no funcionó: '+((eO && eO.message) || 'revísala')); }
+    }
+    else if(action==='quitar-clave-or'){
+      if(!confirm('¿Quitar la clave de OpenRouter?')) return;
+      enSegundoPlano(setDoc(doc(fs, 'privado/ia'), { claveOR:null }, { merge:true }));
+      state.ia = Object.assign({}, state.ia, { claveOR:null }); render();
     }
     else if(action==='abrir-ajuste'){ state.modal = { type:'ajuste-stock', productoId:id, motivo:'Conteo físico', nota:'' }; render(); }
     else if(action==='aj-motivo'){ state.modal.motivo = t.getAttribute('data-m'); var nA = document.getElementById('aj-nota'); if(nA) state.modal.nota = nA.value; render({preservar:true}); }
@@ -4439,7 +4510,7 @@ setPersistence(fbAuth, browserLocalPersistence).catch(function(){});
     else if(action==='leer-compra-ia'){
       var cL = state.compras.find(function(c){ return c.id===id; }); if(!cL) return;
       var esImgL = /^image\//.test(cL.tipoArchivo||'');
-      if(esImgL && !(state.ia && state.ia.clave)){ toast('Primero pon la clave de Gemini en Historial → Lectura de facturas con IA'); return; }
+      if(esImgL && !tieneIA()){ toast('Primero activa la lectura con IA en Historial → Lectura de facturas con IA'); return; }
       state.modal = { type:'pegar-compra', leyendo:true }; render();
       try{ var fL = await leerArchivoCompra(cL); await procesarEntradaCompra({ file:fL, compra:cL }); }
       catch(eL){ state.modal = null; render(); toast(eL && eL.code==='archivo-incompleto' ? 'No pude abrir el archivo de esa factura' : mensajeError(eL)); }
