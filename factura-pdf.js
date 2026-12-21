@@ -315,7 +315,8 @@ export async function generarFacturaPDF(datos){
 
   // Totales y notas (si no caben, nueva página)
   const credito = !cot && v.tipoPago === 'credito';
-  const altoTot = credito ? 104 : 70;
+  const favor = cot ? 0 : (Number(v.saldoFavorAplicado) || 0);
+  const altoTot = (credito ? 104 : 70) + (favor ? (credito ? 20 : 46) : 0);
   if(y + altoTot > LIMITE){ pie(); pdf.addPage(); pagina++; y = continuacion() + 6; }
   const unidades = items.reduce((s, it) => s + (Number(it.cantidad) || 0), 0);
   const wT = 220, xT = PAGE_W - M - wT;
@@ -329,8 +330,13 @@ export async function generarFacturaPDF(datos){
   filaTot('SUBTOTAL', cop(v.total), yT); yT += 22;
   pdf.stroke(LINEA); pdf.line(xT, yT, xT + wT, yT);
   filaTot('TOTAL', cop(v.total), yT + 2, { fondo: NEGRO, color: BLANCO, size: 12, h: 28 }); yT += 32;
+  if(favor){
+    filaTot('SALDO A FAVOR (GARANTÍA)', '- ' + cop(favor), yT, { color: [13, 150, 104] }); yT += 20;
+    if(!credito){ filaTot('A PAGAR', cop((Number(v.total) || 0) - favor), yT, { fondo: AZUL_CLARO, h: 24 }); yT += 26; }
+  }
   if(credito){
-    filaTot('ABONO' + ((Number(v.abono) || 0) > 0 && v.medioPago ? ' · ' + (v.medioPago === 'transferencia' ? 'TRANSF.' : (v.medioPago === 'mixto' ? 'EFECT.+TRANSF.' : 'EFECTIVO')) : ''), cop(v.abono), yT); yT += 20;
+    const abonoCash = Math.max(0, (Number(v.abono) || 0) - favor);
+    filaTot('ABONO' + (abonoCash > 0 && v.medioPago ? ' · ' + (v.medioPago === 'transferencia' ? 'TRANSF.' : (v.medioPago === 'mixto' ? 'EFECT.+TRANSF.' : 'EFECTIVO')) : ''), cop(abonoCash), yT); yT += 20;
     filaTot('SALDO PENDIENTE', cop(v.saldo), yT, { fondo: [253, 236, 236], color: ROJO, h: 24 }); yT += 26;
   }
 

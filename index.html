@@ -761,12 +761,13 @@ setPersistence(fbAuth, browserLocalPersistence).catch(function(){});
     var ventas = state.ventas.filter(function(v){ return v.jornadaId===j.id; }).sort(function(a,b){ return (a.numero||0)-(b.numero||0); });
     var gastos = state.gastos.filter(function(g){ return g.jornadaId===j.id; });
     var r = { facturas:ventas.length, totalVendido:0, contado:0, credito:0, abonos:0, saldoPendiente:0, efectivo:0, transferencia:0, sinMedio:0,
-      cobradoDespues:0, despuesEfectivo:0, despuesTransferencia:0,
+      cobradoDespues:0, despuesEfectivo:0, despuesTransferencia:0, saldoFavor:0,
       unidades:0, totalGastos:0, productos:[], deudores:[], gastos:[], numeros:[] };
     var porProd = {};
     ventas.forEach(function(v){
       var t = Number(v.total)||0;
       r.totalVendido += t; r.numeros.push(v.numero);
+      r.saldoFavor += Number(v.saldoFavorAplicado)||0;
       if(v.tipoPago==='credito'){
         var pp = pagosPosteriores(v);
         r.credito += t; r.abonos += Math.max(0, (Number(v.abono)||0) - (v.abonos||[]).reduce(function(s2,a){ return s2+(Number(a.monto)||0); },0));
@@ -834,6 +835,7 @@ setPersistence(fbAuth, browserLocalPersistence).catch(function(){});
     }
     L.push('Gastos: '+fmtCOP(r.totalGastos));
     if(r.base) L.push('Base para devueltas: '+fmtCOP(r.base));
+    if(r.saldoFavor) L.push('Pagado con saldo a favor (garantías): '+fmtCOP(r.saldoFavor));
     L.push('*Efectivo a entregar: '+fmtCOP(r.efectivoNeto)+'*');
     if(r.cobradoDespues) L.push('Cobrado después de la ruta: '+fmtCOP(r.cobradoDespues)+' (💵 '+fmtCOP(r.despuesEfectivo||0)+' · 📲 '+fmtCOP(r.despuesTransferencia||0)+')');
     L.push('*'+(j.estado==='cerrada'?'Deben todavía':'Quedaron debiendo')+': '+fmtCOP(r.saldoPendiente)+'*');
@@ -1127,18 +1129,42 @@ setPersistence(fbAuth, browserLocalPersistence).catch(function(){});
     });
     enSegundoPlano(b.commit());
   }
-  async function registrarGarantia(productoId, cantidad, clienteId, nota, color){
+  // Garantía: el cliente devuelve el artículo dañado y queda con SALDO A FAVOR por su valor.
+  // No toca el inventario: el cambio se hace con la factura siguiente (ahí sale lo que se lleve y se descuenta el saldo).
+  async function registrarGarantia(productoId, cantidad, clienteId, nota, color, valorUnit){
     var p = productoById(productoId);
     if(!p) return;
     var c = clienteId ? clienteById(clienteId) : null;
+    var saldoG = Math.max(0, Math.round((Number(valorUnit)||0) * (Number(cantidad)||0)));
     var b = writeBatch(fs);
-    actualizarStock(b, p, -Number(cantidad), color);
     b.set(doc(collection(fs,'movimientos')), {
       tipo:'garantia', productoId:productoId, productoNombre:p.nombre+(color?(' - '+color):''), cantidad:Number(cantidad),
       clienteId:clienteId||null, clienteNombre:c?c.nombre:null, nota:nota||'', fecha:todayISO(),
+      valorUnitario:Math.round(Number(valorUnit)||0), saldoFavor:saldoG, delta:0,
       usuarioId:state.auth.user.uid, usuarioNombre:nombreUsuario()
     });
+    if(clienteId && saldoG > 0){
+      b.update(doc(fs, 'clientes/'+clienteId), { saldoFavor: increment(saldoG) });
+      if(c) c.saldoFavor = (Number(c.saldoFavor)||0) + saldoG;
+    }
     enSegundoPlano(b.commit());
+    return saldoG;
+  }
+  // Saldo a favor que se aplica en la factura que se está haciendo (o editando)
+  function favorCheckout(total){
+    if(state.editandoVenta) return Math.min(Number(state.editandoVenta.saldoFavorAplicado)||0, total);
+    if(state.modal && state.modal.crearCliente) return 0;
+    return Math.min(saldoFavorDe(state.selectedClienteId), total);
+  }
+  function saldoFavorDe(clienteId){ var c = clienteById(clienteId); return c ? Math.max(0, Number(c.saldoFavor)||0) : 0; }
+  // Precio al que el cliente compró ese producto la última vez (para el valor de la garantía)
+  function ultimoPrecioCliente(clienteId, productoId, color){
+    var vs = state.ventas.filter(function(v){ return v.clienteId===clienteId; }).sort(function(a,b){ return String(b.fecha).localeCompare(String(a.fecha)); });
+    for(var i = 0; i < vs.length; i++){
+      var it = (vs[i].items||[]).find(function(x){ return x.productoId===productoId && (!color || !x.color || x.color===color); });
+      if(it) return { precio:Number(it.precio)||0, numero:vs[i].numero, fecha:vs[i].fecha };
+    }
+    return null;
   }
   async function crearCliente(data){
     var doc = {
@@ -1212,9 +1238,12 @@ setPersistence(fbAuth, browserLocalPersistence).catch(function(){});
     var jornadaVenta = asegurarJornada(miJornada());
     if(!jornadaVenta){ state.ventaEnCurso = false; toast('Primero inicia la ruta'); return; }
     var tipoPago = state.checkoutPago || 'contado';
-    var abono = tipoPago==='credito' ? Math.max(0, Math.min(total, Number(state.checkoutAbono)||0)) : total;
+    // saldo a favor por garantías: se descuenta del total a pagar
+    var favor = Math.min(saldoFavorDe(cliente.id), total);
+    var cashV = tipoPago==='credito' ? Math.max(0, Math.min(total - favor, Number(state.checkoutAbono)||0)) : total - favor;
+    var abono = tipoPago==='credito' ? favor + cashV : total;
     var saldo = Math.max(0, total - abono);
-    var pagoM = montosPago(abono);
+    var pagoM = montosPago(cashV);
     var medioPago = pagoM.medioPago;
     var partesComp = null;
     if(state.checkoutComprobante && (medioPago==='transferencia' || medioPago==='mixto')){
@@ -1242,9 +1271,14 @@ setPersistence(fbAuth, browserLocalPersistence).catch(function(){});
         plazoCredito: tipoPago==='credito' ? (state.checkoutPlazo || 8) : null,
         fechaVencimiento: tipoPago==='credito' ? fechaVencimiento(fecha, state.checkoutPlazo || 8) : null,
         comentarios:(state.checkoutComentarios||'').trim(),
+        saldoFavorAplicado: favor,
         vendedorId:state.auth.user.uid, vendedorNombre:nombreUsuario()
       };
       b.set(ventaRef, ventaDoc);
+      if(favor > 0){
+        b.update(doc(fs, 'clientes/'+cliente.id), { saldoFavor: increment(-favor) });
+        var cliLocal = clienteById(cliente.id); if(cliLocal) cliLocal.saldoFavor = Math.max(0, (Number(cliLocal.saldoFavor)||0) - favor);
+      }
       (partesComp||[]).forEach(function(d, i){ b.set(doc(fs, 'comprobantes/'+ventaRef.id+'_'+i), { ventaId:ventaRef.id, parte:i, data:d, creadoPor:state.auth.user.uid }); });
       // un solo update por producto, sumando todos los colores del pedido
       var porProducto = {};
@@ -1306,7 +1340,10 @@ setPersistence(fbAuth, browserLocalPersistence).catch(function(){});
     if(!cliente){ toast('Elige el cliente'); return; }
     var total = items.reduce(function(s,it){ return s+it.subtotal; }, 0);
     var tipoPago = state.checkoutPago || 'contado';
-    var abono = tipoPago==='credito' ? Math.max(0, Math.min(total, Number(state.checkoutAbono)||0)) : total;
+    var favOrig = Number(orig.saldoFavorAplicado)||0;
+    var favE = Math.min(favOrig, total);
+    var cashE = tipoPago==='credito' ? Math.max(0, Math.min(total - favE, Number(state.checkoutAbono)||0)) : total - favE;
+    var abono = tipoPago==='credito' ? favE + cashE : total;
     var saldo = Math.max(0, total - abono);
 
     var delta = {};
@@ -1344,7 +1381,7 @@ setPersistence(fbAuth, browserLocalPersistence).catch(function(){});
       });
     });
     var ruta = rutaById(cliente.rutaId);
-    var pagoE = montosPago(abono);
+    var pagoE = montosPago(cashE);
     var partesCompE = null;
     if(state.checkoutComprobante && (pagoE.medioPago==='transferencia' || pagoE.medioPago==='mixto')){
       try{ partesCompE = await partesComprobante(state.checkoutComprobante); }
@@ -1354,7 +1391,7 @@ setPersistence(fbAuth, browserLocalPersistence).catch(function(){});
     var cambios = {
       clienteId:cliente.id, clienteNombre:cliente.nombre, clienteTelefono:cliente.telefono||'',
       rutaId:cliente.rutaId||orig.rutaId||null, rutaNombre:ruta?ruta.nombre:(orig.rutaNombre||''),
-      items:items, total:total, tipoPago:tipoPago, abono:abono, saldo:saldo, medioPago: pagoE.medioPago,
+      items:items, total:total, tipoPago:tipoPago, abono:abono, saldo:saldo, medioPago: pagoE.medioPago, saldoFavorAplicado: favE,
       montoEfectivo:pagoE.montoEfectivo, montoTransferencia:pagoE.montoTransferencia,
       plazoCredito: tipoPago==='credito' ? (state.checkoutPlazo || 8) : null,
       fechaVencimiento: tipoPago==='credito' ? fechaVencimiento(orig.fecha, state.checkoutPlazo || 8) : null,
@@ -1363,6 +1400,8 @@ setPersistence(fbAuth, browserLocalPersistence).catch(function(){});
     };
     if(partesCompE) cambios.comprobantePartes = partesCompE.length;
     b.update(doc(fs, 'ventas/'+orig.id), cambios);
+    // si la factura bajó de valor y no alcanzó a usar todo el saldo a favor, lo que sobra vuelve al cliente
+    if(favOrig - favE > 0 && orig.clienteId) b.update(doc(fs, 'clientes/'+orig.clienteId), { saldoFavor: increment(favOrig - favE) });
     enSegundoPlano(b.commit());
 
     var actualizada = Object.assign({}, orig, cambios);
@@ -1376,6 +1415,12 @@ setPersistence(fbAuth, browserLocalPersistence).catch(function(){});
   // Elimina una factura y devuelve todas sus unidades al inventario (por color cuando aplica).
   function eliminarVenta(venta){
     var b = writeBatch(fs);
+    // el saldo a favor que se usó en esta factura vuelve al cliente
+    var favDel = Number(venta.saldoFavorAplicado)||0;
+    if(favDel > 0 && venta.clienteId){
+      b.update(doc(fs, 'clientes/'+venta.clienteId), { saldoFavor: increment(favDel) });
+      var cliDel = clienteById(venta.clienteId); if(cliDel) cliDel.saldoFavor = (Number(cliDel.saldoFavor)||0) + favDel;
+    }
     var porProd = {};
     (venta.items||[]).forEach(function(it){
       var n = Number(it.cantidad)||0; if(!n) return;
@@ -1476,11 +1521,17 @@ setPersistence(fbAuth, browserLocalPersistence).catch(function(){});
     });
     lineas.push(SEP);
     lineas.push('*TOTAL: '+fmtCOP(total)+'*');
+    var favTF = pago ? (Number(pago.favor)||0) : 0;
+    if(favTF > 0){
+      lineas.push('Saldo a favor (garantía): -'+fmtCOP(favTF));
+      if(!pago || pago.tipo!=='credito') lineas.push('*A pagar: '+fmtCOP(Math.max(0, total - favTF))+'*');
+    }
     lineas.push('');
     if(pago){
       if(pago.tipo==='credito'){
         lineas.push('Forma de pago: *CRÉDITO*');
-        lineas.push('Abono: '+fmtCOP(pago.abono||0)+((pago.abono>0 && pago.medio)?(' ('+textoMedio(pago)+')'):''));
+        var abCash = Math.max(0, (pago.abono||0) - favTF);
+        lineas.push('Abono: '+fmtCOP(abCash)+((abCash>0 && pago.medio)?(' ('+textoMedio(pago)+')'):''));
         lineas.push('*Saldo pendiente: '+fmtCOP(Math.max(0,total-(pago.abono||0)))+'*');
         if(pago.vence) lineas.push('*Vence: '+new Date(pago.vence).toLocaleDateString('es-CO')+'*');
         var saldoTF = Math.max(0,total-(pago.abono||0));
@@ -2241,7 +2292,7 @@ setPersistence(fbAuth, browserLocalPersistence).catch(function(){});
   function reenviarFactura(venta){
     var cliente = clienteById(venta.clienteId) || {nombre:venta.clienteNombre, telefono:venta.clienteTelefono, direccion:''};
     var cfg = state.config || {empresaNombre:'Casa LED'};
-    var pago = {tipo:venta.tipoPago||'contado', abono:venta.abono, medio:venta.medioPago, montoEfectivo:venta.montoEfectivo, montoTransferencia:venta.montoTransferencia, vence:vencimientoDe(venta)};
+    var pago = {tipo:venta.tipoPago||'contado', abono:venta.abono, medio:venta.medioPago, montoEfectivo:venta.montoEfectivo, montoTransferencia:venta.montoTransferencia, vence:vencimientoDe(venta), favor:Number(venta.saldoFavorAplicado)||0};
     enviarFacturaWhatsapp(venta.numero, cliente, venta.items, venta.total, cfg, pago);
   }
 
@@ -2667,7 +2718,8 @@ setPersistence(fbAuth, browserLocalPersistence).catch(function(){});
       '</select>'+
       (jornada && !clientesRuta.length ? '<div class="small muted" style="margin-top:8px;">No hay clientes en '+esc(jornada.rutaNombre)+'. Lo puedes crear al revisar la factura.</div>' : '')+
       (clienteSel && clienteSel.direccion ? '<div class="small muted" style="margin-top:8px;">'+esc(clienteSel.direccion)+'</div>' : '') +
-      (clienteSel ? '<div class="small" style="margin-top:6px;font-weight:600;">🕒 '+esc(textoUltimaCompra(clienteSel.id))+'</div>' : '') +
+      (clienteSel ? '<div class="small" style="margin-top:6px;font-weight:600;">🕒 '+esc(textoUltimaCompra(clienteSel.id))+'</div>' : '')+
+      (clienteSel && saldoFavorDe(clienteSel.id) ? '<div class="small" style="margin-top:4px;font-weight:700;color:var(--green);">💰 Tiene '+fmtCOP(saldoFavorDe(clienteSel.id))+' a favor por garantía: se descuenta solo al facturar.</div>' : '') +
       '</div>';
 
     var productosHtml = state.productos.length ? state.productos.map(function(p){
@@ -3063,7 +3115,7 @@ setPersistence(fbAuth, browserLocalPersistence).catch(function(){});
           '<span class="product-name">'+esc(m.productoNombre)+'</span>'+
           '<span class="badge badge-garantia">-'+m.cantidad+'</span>'+
         '</div>'+
-        (m.clienteNombre ? '<div class="small" style="margin-top:3px;">👤 <strong>'+esc(m.clienteNombre)+'</strong></div>' : '')+
+        (m.clienteNombre ? '<div class="small" style="margin-top:3px;">👤 <strong>'+esc(m.clienteNombre)+'</strong>'+(m.saldoFavor ? ' · <span style="color:var(--green);font-weight:700;">💰 '+fmtCOP(m.saldoFavor)+' a favor</span>' : '')+'</div>' : '')+
         '<div class="small muted" style="margin-top:3px;">'+fmtFecha(m.fecha)+(m.nota?(' · '+esc(m.nota)):'')+'</div>'+
       '</div>';
     }).join('') : '<div class="empty">No se han registrado garantías.</div>';
@@ -3584,15 +3636,24 @@ setPersistence(fbAuth, browserLocalPersistence).catch(function(){});
       var totalRF = itemsRF.reduce(function(s,it){return s+it.subtotal;},0);
       var clienteRF = clienteCheckout();
       var cfgRF = cfgEmpresa();
-      var pagoRF = {tipo: state.checkoutPago||'contado', abono: state.checkoutPago==='credito' ? (Number(state.checkoutAbono)||0) : totalRF, medio: state.checkoutMedio||'efectivo', comentarios:(state.checkoutComentarios||'').trim(),
-        montoEfectivo: montosPago(state.checkoutPago==='credito' ? (Number(state.checkoutAbono)||0) : totalRF).montoEfectivo,
-        montoTransferencia: montosPago(state.checkoutPago==='credito' ? (Number(state.checkoutAbono)||0) : totalRF).montoTransferencia,
+      var favRF = favorCheckout(totalRF);
+      var porPagarRF = totalRF - favRF;
+      var cashRF = state.checkoutPago==='credito' ? Math.max(0, Math.min(porPagarRF, Number(state.checkoutAbono)||0)) : porPagarRF;
+      var pagoRF = {tipo: state.checkoutPago||'contado', abono: state.checkoutPago==='credito' ? favRF + cashRF : totalRF, favor: favRF, medio: state.checkoutMedio||'efectivo', comentarios:(state.checkoutComentarios||'').trim(),
+        montoEfectivo: montosPago(cashRF).montoEfectivo,
+        montoTransferencia: montosPago(cashRF).montoTransferencia,
         vence: state.checkoutPago==='credito' ? fechaVencimiento(state.editandoVenta ? state.editandoVenta.fecha : todayISO(), state.checkoutPlazo || 8) : null};
       var saldoRF = Math.max(0, totalRF - (pagoRF.abono||0));
       var previewTexto = textoFactura('(sin asignar)', clienteRF, itemsRF, totalRF, cfgRF, pagoRF);
       var bloqueCliente = htmlBloqueCliente(clientesParaVenta());
       html = '<h3>'+(state.editandoVenta?('Editar factura #'+state.editandoVenta.numero):'Revisar factura')+'</h3>'+
         bloqueCliente+
+        (favRF > 0 ? '<div class="card" style="padding:10px 12px;margin-bottom:12px;border-color:var(--green);">'+
+          '<div class="row between small"><span>Total productos</span><span class="mono">'+fmtCOP(totalRF)+'</span></div>'+
+          '<div class="row between small" style="color:var(--green);font-weight:700;"><span>💰 Saldo a favor (garantía)</span><span class="mono">- '+fmtCOP(favRF)+'</span></div>'+
+          '<div class="row between" style="margin-top:4px;padding-top:4px;border-top:1px solid var(--border);"><strong>A pagar</strong><strong class="mono">'+fmtCOP(porPagarRF)+'</strong></div>'+
+          (!state.editandoVenta && saldoFavorDe(state.selectedClienteId) > favRF ? '<div class="small muted">Le quedan '+fmtCOP(saldoFavorDe(state.selectedClienteId) - favRF)+' a favor para otra compra.</div>' : '')+
+        '</div>' : '')+
         '<label>Forma de pago</label>'+
         '<div class="chips" style="margin-bottom:10px;">'+
           '<button class="chip'+(state.checkoutPago!=='credito'?' active':'')+'" data-action="set-tipo-pago" data-tipo="contado">Contado</button>'+
@@ -3604,7 +3665,7 @@ setPersistence(fbAuth, browserLocalPersistence).catch(function(){});
             [8,15].map(function(d){ return '<button class="chip'+((state.checkoutPlazo||8)===d?' active':'')+'" data-action="set-plazo" data-dias="'+d+'">'+d+' días</button>'; }).join('')+
           '</div>'+
           '<div class="small" style="margin-bottom:10px;">Vence el <strong>'+esc(new Date(fechaVencimiento(state.editandoVenta ? state.editandoVenta.fecha : todayISO(), state.checkoutPlazo || 8)).toLocaleDateString('es-CO'))+'</strong></div>'+
-          '<div class="field"><label>Abono (pago inicial)</label><input id="rf-abono" type="number" min="0" max="'+totalRF+'" value="'+(state.checkoutAbono||0)+'" data-total="'+totalRF+'"></div>'+
+          '<div class="field"><label>Abono (pago inicial'+(favRF?', aparte del saldo a favor':'')+')</label><input id="rf-abono" type="number" min="0" max="'+porPagarRF+'" value="'+(state.checkoutAbono||0)+'" data-total="'+porPagarRF+'" data-real="'+totalRF+'" data-favor="'+favRF+'"></div>'+
           '<div class="small muted" style="margin-bottom:10px;">Saldo pendiente: <strong id="rf-saldo">'+fmtCOP(saldoRF)+'</strong></div>'
           : '<div class="small muted" style="margin-bottom:10px;">Se registra como pagada de contado.</div>')+
         '<label>'+(state.checkoutPago==='credito' ? 'Medio de pago del abono' : 'Medio de pago')+'</label>'+
@@ -3614,7 +3675,7 @@ setPersistence(fbAuth, browserLocalPersistence).catch(function(){});
           '<button class="chip'+(state.checkoutMedio==='mixto'?' active':'')+'" data-action="set-medio-pago" data-medio="mixto">💵+📲 Efectivo y transferencia</button>'+
         '</div>'+
         (state.checkoutMedio==='mixto' ? (function(){
-          var pagadoRF = state.checkoutPago==='credito' ? (Number(state.checkoutAbono)||0) : totalRF;
+          var pagadoRF = cashRF;
           var trRF = Math.max(0, Math.min(pagadoRF, Number(state.checkoutTransf)||0));
           return '<div class="field-row">'+
             '<div class="field"><label>¿Cuánto por transferencia?</label><input id="rf-transf" type="number" inputmode="numeric" min="0" value="'+(state.checkoutTransf||'')+'" data-pagado="'+pagadoRF+'"></div>'+
@@ -4095,6 +4156,7 @@ setPersistence(fbAuth, browserLocalPersistence).catch(function(){});
             filaB('💵 En efectivo'+(rm.sinMedio?' <span class="muted">(incluye '+fmtCOP(rm.sinMedio)+' sin medio registrado)</span>':''), fmtCOP((rm.efectivo||0)+(rm.sinMedio||0)))+
             filaB('📲 Por transferencia', fmtCOP(rm.transferencia||0)) : '')+
           filaB('Gastos de ruta', '− '+fmtCOP(rm.totalGastos), 'var(--red)')+
+          (rm.saldoFavor ? filaB('💰 Pagado con saldo a favor (garantías, no es plata)', fmtCOP(rm.saldoFavor)) : '')+
           (rm.base ? filaB('💰 Base para devueltas (se devuelve)', '+ '+fmtCOP(rm.base)) : '')+
           filaB('Efectivo a entregar', fmtCOP(rm.efectivoNeto), 'var(--green)', true)+
         '</div>'+
@@ -4211,6 +4273,25 @@ setPersistence(fbAuth, browserLocalPersistence).catch(function(){});
             gSel.colores.map(function(c){return '<option value="'+esc(c)+'">'+esc(c)+' (stock '+((gSel.stockPorColor&&gSel.stockPorColor[c])||0)+')</option>';}).join('')+
           '</select></div>' : '')+
         '<div class="field"><label>Cantidad</label><input id="mg-cantidad" type="number" value="'+esc(state.modal.cantidad||'1')+'" min="1"></div>'+
+        (function(){
+          var pG = productoById(state.modal.selectedProductoId || (state.productos[0] && state.productos[0].id));
+          var colorG = state.modal.color || (pG && pG.colores && pG.colores[0]) || null;
+          var ult = (gCli && pG) ? ultimoPrecioCliente(gCli, pG.id, colorG) : null;
+          if(!state.modal.valorEditado) state.modal.valor = ult ? ult.precio : ((pG && Number(pG.costoVenta)) || 0);
+          var cantG = Math.max(1, Number(state.modal.cantidad)||1);
+          return '<div class="field"><label>Valor por unidad (saldo a favor)</label>'+
+              '<input id="mg-valor" type="text" inputmode="numeric" value="'+(Number(state.modal.valor)||'')+'"></div>'+
+            '<div class="small" style="margin:-4px 0 10px;'+(ult?'':'color:var(--amber);')+'">'+
+              (!gCli ? 'Elige el cliente para buscar a cuánto lo compró.' :
+                (ult ? 'Lo compró a <strong>'+fmtCOP(ult.precio)+'</strong> en la factura #'+esc(ult.numero)+' ('+fmtFecha(ult.fecha)+'). Si su factura dice otro valor, cámbialo.'
+                     : 'No encontré compras de este producto para este cliente: pon el valor de su factura a mano.'))+
+            '</div>'+
+            '<div class="card" style="padding:10px 12px;margin-bottom:12px;border-color:var(--green);">'+
+              '<div class="row between"><span class="small">💰 Saldo a favor que queda</span><strong class="mono" style="color:var(--green);">'+fmtCOP((Number(state.modal.valor)||0) * cantG)+'</strong></div>'+
+              (gCli && saldoFavorDe(gCli) ? '<div class="small muted">Ya tenía '+fmtCOP(saldoFavorDe(gCli))+' a favor; quedará en '+fmtCOP(saldoFavorDe(gCli) + (Number(state.modal.valor)||0) * cantG)+'.</div>' : '')+
+              '<div class="small muted">Se le descuenta solo en su próxima factura. El inventario no cambia: lo que se lleve sale en esa factura.</div>'+
+            '</div>';
+        })()+
         '<div class="field"><label>Motivo / nota</label><input id="mg-nota" value="'+esc(state.modal.nota||'')+'" placeholder="Ej: falla de fábrica"></div>'+
         '<div class="row" style="margin-top:10px;">'+
           '<button class="btn btn-primary" style="flex:1" data-action="guardar-garantia">Registrar</button>'+
@@ -4825,7 +4906,7 @@ setPersistence(fbAuth, browserLocalPersistence).catch(function(){});
       (ve.items||[]).forEach(function(it){ var k = claveItem(it); state.cart[k] = (state.cart[k]||0) + (Number(it.cantidad)||0); });
       state.selectedClienteId = ve.clienteId || null;
       state.checkoutPago = ve.tipoPago || 'contado';
-      state.checkoutAbono = ve.tipoPago==='credito' ? (Number(ve.abono)||0) : 0;
+      state.checkoutAbono = ve.tipoPago==='credito' ? Math.max(0, (Number(ve.abono)||0) - (Number(ve.saldoFavorAplicado)||0)) : 0;
       state.checkoutComentarios = ve.comentarios || '';
       state.checkoutMedio = ve.medioPago || 'efectivo';
       state.checkoutTransf = ve.medioPago==='mixto' ? (Number(ve.montoTransferencia)||0) : 0;
@@ -5000,8 +5081,11 @@ setPersistence(fbAuth, browserLocalPersistence).catch(function(){});
       var colorG = colorElG ? colorElG.value : null;
       if(!cliId){ toast('Elige el cliente que entrega la garantía'); var selC = document.getElementById('mg-cliente'); if(selC) selC.focus(); return; }
       if(!prodId || cantG<=0){ toast('Completa producto y cantidad'); return; }
-      await registrarGarantia(prodId, cantG, cliId, notaG, colorG);
-      state.modal=null; render(); toast('Garantía registrada');
+      var valorG = Math.round(Number(String((document.getElementById('mg-valor')||{}).value||'').replace(/[^0-9]/g,''))||0);
+      if(!(valorG > 0)){ toast('Pon el valor del artículo (el de su factura)'); return; }
+      var saldoNuevo = await registrarGarantia(prodId, cantG, cliId, notaG, colorG, valorG);
+      var cliG = clienteById(cliId);
+      state.modal=null; render(); toast('Garantía registrada · '+(cliG?cliG.nombre.split(' ')[0]:'el cliente')+' tiene '+fmtCOP(saldoFavorDe(cliId) || saldoNuevo)+' a favor para su próxima factura');
     }
     else if(action==='guardar-gasto'){
       var conceptoG = document.getElementById('mga-concepto').value.trim();
@@ -5066,6 +5150,12 @@ setPersistence(fbAuth, browserLocalPersistence).catch(function(){});
 
   document.addEventListener('input', function(e){
     if(e.target.id==='enc-texto' && state.modal && state.modal.type==='encargos'){ state.modal.texto = e.target.value; return; }
+    if((e.target.id==='mg-valor' || e.target.id==='mg-cantidad') && state.modal && state.modal.type==='nueva-garantia'){
+      if(e.target.id==='mg-valor'){ state.modal.valor = Number(String(e.target.value).replace(/[^0-9]/g,''))||0; state.modal.valorEditado = true; }
+      else state.modal.cantidad = e.target.value;
+      var mgN3 = document.getElementById('mg-nota'); if(mgN3) state.modal.nota = mgN3.value;
+      render({preservar:true}); return;
+    }
     if(e.target.classList && e.target.classList.contains('pd-cant') && state.pedido){
       var vP = Math.max(0, Math.floor(Number(e.target.value)||0));
       state.pedido.cant[e.target.getAttribute('data-pk')] = vP || '';
@@ -5100,6 +5190,8 @@ setPersistence(fbAuth, browserLocalPersistence).catch(function(){});
     }
     if(e.target.id==='rf-abono'){
       var total = Number(e.target.getAttribute('data-total'))||0;
+      var favA = Number(e.target.getAttribute('data-favor'))||0;
+      var totalReal = Number(e.target.getAttribute('data-real'))||total;
       var abono = Math.max(0, Math.min(total, Number(e.target.value)||0));
       state.checkoutAbono = e.target.value;
       var saldoEl = document.getElementById('rf-saldo');
@@ -5108,7 +5200,7 @@ setPersistence(fbAuth, browserLocalPersistence).catch(function(){});
       var clienteRF = clienteCheckout();
       var cfgRF = cfgEmpresa();
       var previewEl = document.getElementById('rf-preview');
-      if(previewEl) previewEl.textContent = textoFactura('(sin asignar)', clienteRF, itemsRF, total, cfgRF, {tipo:'credito', abono:abono, medio:state.checkoutMedio||'efectivo', comentarios:(state.checkoutComentarios||'').trim(),
+      if(previewEl) previewEl.textContent = textoFactura('(sin asignar)', clienteRF, itemsRF, totalReal, cfgRF, {tipo:'credito', abono:favA + abono, favor:favA, medio:state.checkoutMedio||'efectivo', comentarios:(state.checkoutComentarios||'').trim(),
         vence: fechaVencimiento(state.editandoVenta ? state.editandoVenta.fecha : todayISO(), state.checkoutPlazo || 8)});
     }
   });
@@ -5217,10 +5309,15 @@ setPersistence(fbAuth, browserLocalPersistence).catch(function(){});
       if(mgC) state.modal.clienteId = mgC.value;
       if(mgN) state.modal.cantidad = mgN.value;
       if(mgT) state.modal.nota = mgT.value;
-      state.modal.selectedProductoId = e.target.value;
+      state.modal.selectedProductoId = e.target.value; state.modal.valorEditado = false; state.modal.color = null;
       render();
     }
-    else if(e.target.id==='mg-cliente' && state.modal && state.modal.type==='nueva-garantia'){ state.modal.clienteId = e.target.value; }
+    else if(e.target.id==='mg-cliente' && state.modal && state.modal.type==='nueva-garantia'){
+      var mgN2 = document.getElementById('mg-cantidad'), mgT2 = document.getElementById('mg-nota');
+      if(mgN2) state.modal.cantidad = mgN2.value; if(mgT2) state.modal.nota = mgT2.value;
+      state.modal.clienteId = e.target.value; state.modal.valorEditado = false; render();
+    }
+    else if(e.target.id==='mg-color' && state.modal && state.modal.type==='nueva-garantia'){ state.modal.color = e.target.value; if(!state.modal.valorEditado) render({preservar:true}); }
     else if(e.target.id==='bulk-foto-input'){
       var files = Array.prototype.slice.call(e.target.files||[]);
       if(!files.length) return;
