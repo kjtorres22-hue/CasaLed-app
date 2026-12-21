@@ -282,7 +282,7 @@
 </div>
 <script type="module">
 import { firebaseConfig, OWNER_EMAIL, USE_EMULATORS } from './firebase-config.js';
-import { generarFacturaPDF, generarSoporteDIAN, generarPedidoPDF, TITULO_DOC } from './factura-pdf.js';
+import { unirImagenesEnPDF, generarFacturaPDF, generarSoporteDIAN, generarPedidoPDF, TITULO_DOC } from './factura-pdf.js';
 import { leerPDF, textoAPaginas, parsearFactura, leerRUT, pdfAImagenes, leerFacturaConIA, elegirModeloGemini, listarModelosGemini, familiaModelo, MODELO_PREFERIDO,
     listarModelosOpenRouter, probarClaveOpenRouter, leerFacturaConOpenRouter } from './compras-parser.js';
 import { initializeApp } from 'https://www.gstatic.com/firebasejs/10.14.1/firebase-app.js';
@@ -344,7 +344,7 @@ setPersistence(fbAuth, browserLocalPersistence).catch(function(){});
     editandoVenta: null
   };
   var unsub = [];
-  var ADMIN_ACTIONS = ['abrir-nuevo-producto','abrir-editar-producto','abrir-entrada','eliminar-producto','guardar-empresa','trigger-bulk-fotos','mover-arriba','mover-abajo','toggle-reordenar','cambiar-rol','importar-datos','crear-ruta','eliminar-ruta','guardar-numeracion','editar-factura','eliminar-factura','editar-gasto','abrir-incluir-facturas','incluir-facturas','exportar-ventas','exportar-compras','nueva-compra','editar-compra','adjuntar-compra','ver-compra','guardar-compra','eliminar-compra','agregar-factura-compra','pegar-compra-portapapeles','elegir-archivo-compra','aplicar-compra','compra-solo-archivar','leer-rut','marcar-pagado','abrir-cobros','abrir-pedido','cerrar-pedido','limpiar-pedido','generar-pedido','eliminar-encargo','abrir-valor-inventario','exportar-valor-inventario','abrir-ajuste','guardar-ajuste','guardar-clave-ia','quitar-clave-ia','guardar-clave-or','quitar-clave-or','pd-ruta','pd-sugerir','ver-proveedor','editar-proveedor','guardar-proveedor','pedido-proveedor','leer-compra-ia','pedir-faltantes','eliminar-cotizacion'];
+  var ADMIN_ACTIONS = ['abrir-nuevo-producto','abrir-editar-producto','abrir-entrada','eliminar-producto','guardar-empresa','trigger-bulk-fotos','mover-arriba','mover-abajo','toggle-reordenar','cambiar-rol','importar-datos','crear-ruta','eliminar-ruta','guardar-numeracion','editar-factura','eliminar-factura','editar-gasto','abrir-incluir-facturas','incluir-facturas','exportar-ventas','exportar-compras','nueva-compra','editar-compra','adjuntar-compra','ver-compra','guardar-compra','eliminar-compra','agregar-factura-compra','pegar-compra-portapapeles','elegir-archivo-compra','aplicar-compra','compra-solo-archivar','leer-rut','marcar-pagado','abrir-cobros','abrir-pedido','cerrar-pedido','limpiar-pedido','generar-pedido','eliminar-encargo','abrir-valor-inventario','exportar-valor-inventario','abrir-ajuste','guardar-ajuste','guardar-clave-ia','quitar-clave-ia','guardar-clave-or','quitar-clave-or','pd-ruta','pd-sugerir','ver-proveedor','editar-proveedor','guardar-proveedor','pedido-proveedor','leer-compra-ia','rc-dup','pedir-faltantes','eliminar-cotizacion'];
   var sampleApi = null; // el análisis con IA solo existía dentro de Claude
 
   function mensajeError(err){
@@ -1822,19 +1822,41 @@ setPersistence(fbAuth, browserLocalPersistence).catch(function(){});
     if(!state.modal || state.modal.type!=='pegar-compra') state.modal = {type:'pegar-compra'};
     state.modal.leyendo = true; state.modal.error = ''; render();
     try{
-      var res, archivo = entrada.file || null, esFoto = false;
+      var res, archivo = entrada.file || null, esFoto = false, paginasURL = null;
       var claveIA = state.isAdmin && tieneIA();
-      if(archivo && (/pdf/i.test(archivo.type) || /\.pdf$/i.test(archivo.name||''))){
+      if(entrada.files && entrada.files.length > 1){
+        // varias páginas de una misma factura: se leen juntas y se guardan como un solo PDF
+        if(!claveIA){ throw { code:'gemini', status:0, message:'para leer varias fotos juntas activa la lectura con IA en Historial → Lectura de facturas con IA.' }; }
+        state.modal.leyendoIA = true; state.modal.reintento = 'Preparando '+entrada.files.length+' páginas…'; render();
+        var partesM = []; paginasURL = [];
+        for(var iF = 0; iF < entrada.files.length; iF++){
+          var fM = entrada.files[iF];
+          if(/pdf/i.test(fM.type) || /\.pdf$/i.test(fM.name||'')){
+            var bufM = new Uint8Array(await fM.arrayBuffer());
+            partesM.push({ bytes:bufM, mime:'application/pdf' });
+            paginasURL = paginasURL.concat(await pdfAImagenes(bufM.slice(0), { escala:1.5 }));
+          } else if(/^image\//.test(fM.type)){
+            var duM = await reducirImagen(fM, 2000, 0.85);
+            partesM.push({ bytes:base64ABytes(duM.split(',')[1]), mime:'image/jpeg' });
+            paginasURL.push(duM);
+          }
+        }
+        if(!partesM.length) throw { code:'vacio' };
+        esFoto = true;
+        res = await leerConIA(partesM);
+        archivo = new File([await unirImagenesEnPDF(paginasURL)], 'factura-compra'+(res.numero?('-'+String(res.numero).replace(/\W+/g,'')):'')+'-'+paginasURL.length+'pag.pdf', { type:'application/pdf' });
+      } else if(archivo && (/pdf/i.test(archivo.type) || /\.pdf$/i.test(archivo.name||''))){
         var bufPdf = await archivo.arrayBuffer();
         res = parsearFactura(await leerPDF(bufPdf.slice(0)));
         // PDF escaneado (sin texto): se lo pasamos a la IA
-        if(!res.lineas.length && claveIA){ state.modal.leyendoIA = true; render(); res = await leerConIA(new Uint8Array(bufPdf), 'application/pdf'); }
+        if(!res.lineas.length && claveIA){ state.modal.leyendoIA = true; render(); res = await leerConIA([{ bytes:new Uint8Array(bufPdf), mime:'application/pdf' }]); }
       } else if(archivo && /^image\//.test(archivo.type)){
         esFoto = true;
         if(claveIA){
           state.modal.leyendoIA = true; render();
           var dataUrlIA = await reducirImagen(archivo, 2000, 0.85);
-          res = await leerConIA(base64ABytes(dataUrlIA.split(',')[1]), 'image/jpeg');
+          res = await leerConIA([{ bytes:base64ABytes(dataUrlIA.split(',')[1]), mime:'image/jpeg' }]);
+          paginasURL = [dataUrlIA];
         } else res = { proveedor:'', numero:'', fecha:'', total:0, lineas:[], suma:0 };
       } else {
         var texto = entrada.texto != null ? entrada.texto : (archivo ? await archivo.text() : '');
@@ -1850,10 +1872,12 @@ setPersistence(fbAuth, browserLocalPersistence).catch(function(){});
       });
       var dup = entrada.compra || buscarCompraDuplicada(res.proveedor, res.numero);
       state.modal = {
-        type:'revisar-compra', archivo: entrada.compra ? null : archivo, esFoto:esFoto, duplicada:dup, fija: !!entrada.compra,
+        type:'revisar-compra', archivo: entrada.compra ? null : archivo, esFoto:esFoto, duplicada:dup, fija: !!entrada.compra, paginasURL: paginasURL,
+        // ya registrada con productos: hay que decir si es otra página o la misma factura repetida
+        modoDup: (dup && !entrada.compra && !sinSumar(dup)) ? null : undefined,
         cab:{ proveedor:res.proveedor || (dup&&dup.proveedor) || '', numero:res.numero || (entrada.compra && entrada.compra.numero) || '', fecha:res.fecha||fechaLocalISO(todayISO()), total:res.total||res.suma||0,
           datos: Object.assign({ nit:'', telefono:'', direccion:'', ciudad:'', correo:'' }, (dup && dup.proveedorDatos) || {}, res.proveedorDatos || {}) },
-        porIA: !!res.porIA, modeloIA: res.modeloIA || '',
+        porIA: !!res.porIA, modeloIA: res.modeloIA || '', totalLeido: Number(res.total)||0,
         suma:res.suma, lineas:lineas, actualizarCostos: lineas.length>0, sumarStock: lineas.length>0 && (!dup || sinSumar(dup))
       };
       render();
@@ -1865,9 +1889,6 @@ setPersistence(fbAuth, browserLocalPersistence).catch(function(){});
       render();
     }
   }
-  // Lee una foto o PDF escaneado con Gemini; elige el modelo la primera vez y lo recuerda
-  // Lee con Gemini: siempre empieza con el modelo predeterminado (gemini-3.6-flash).
-  // Si ese no responde, busca otro que sí responda solo para esta factura.
   // Explica en pocas palabras por qué falló un modelo (para mostrarlo en pantalla)
   function motivoGemini(e){
     if(!e) return 'error';
@@ -1881,7 +1902,7 @@ setPersistence(fbAuth, browserLocalPersistence).catch(function(){});
   // Lee la factura con IA probando varios servicios en cadena (Gemini y OpenRouter, ambos gratis).
   // Aprende solo: empieza por el modelo que funcionó la última vez; si ese falla o no contesta en 60 s,
   // alterna entre Gemini y OpenRouter (infraestructuras distintas) hasta 6 intentos, y dice en pantalla qué pasó con cada uno.
-  async function leerConIA(bytes, mime){
+  async function leerConIA(partes){
     var ia = state.ia || {};
     var falla = function(e){ return e && e.code==='gemini' && ([500, 502, 503, 504, 429, 404, 408, 422, 402].indexOf(e.status) > -1 || /high demand|overloaded|unavailable|quota|exhausted|rate.?limit|no endpoints|provider/i.test(e.message||'')); };
     var aviso = function(t){ if(state.modal){ state.modal.reintento = t; render(); } };
@@ -1889,8 +1910,13 @@ setPersistence(fbAuth, browserLocalPersistence).catch(function(){});
     var imagenesOR = null;
     var imagenes = async function(){
       if(imagenesOR) return imagenesOR;
-      if(/pdf/i.test(mime)){ var pags = await pdfAImagenes(bytes, { escala:1.6 }); imagenesOR = pags.slice(0, 3); }
-      else { imagenesOR = ['data:'+mime+';base64,'+bytesABase64(bytes)]; }
+      imagenesOR = [];
+      for(var ip = 0; ip < partes.length; ip++){
+        var pz = partes[ip];
+        if(/pdf/i.test(pz.mime)){ var pags = await pdfAImagenes(pz.bytes.slice(0), { escala:1.6 }); imagenesOR = imagenesOR.concat(pags); }
+        else imagenesOR.push('data:'+pz.mime+';base64,'+bytesABase64(pz.bytes));
+      }
+      imagenesOR = imagenesOR.slice(0, 8);
       return imagenesOR;
     };
     var anotar = function(c, ok){
@@ -1906,7 +1932,7 @@ setPersistence(fbAuth, browserLocalPersistence).catch(function(){});
       intentados[c.id] = 1;
       aviso((notas.length ? notas.join(' · ')+'. ' : '')+'Leyendo con '+c.modelo+'…');
       try{
-        var res = c.prov==='gemini' ? await leerFacturaConIA(bytes, mime, ia.clave, c.modelo) : await leerFacturaConOpenRouter(await imagenes(), ia.claveOR, c.modelo);
+        var res = c.prov==='gemini' ? await leerFacturaConIA(partes, null, ia.clave, c.modelo) : await leerFacturaConOpenRouter(await imagenes(), ia.claveOR, c.modelo);
         if(!res.lineas.length && !res.proveedor) throw { code:'gemini', status:422, message:'no encontró productos' };
         anotar(c, true);
         res.modeloIA = c.modelo;
@@ -1985,7 +2011,8 @@ setPersistence(fbAuth, browserLocalPersistence).catch(function(){});
     var faltaColor = activas.filter(function(l){ var p = productoById(l.productoId); return p && p.colores && p.colores.length && !l.color && m.sumarStock; });
     if(faltaColor.length){ toast('Elige el color de: '+faltaColor.map(function(l){ return l.codigo||l.descripcion; }).join(', ')); return; }
     if(sinAsignar.length && !confirm(sinAsignar.length+' producto(s) sin asignar no se tendrán en cuenta. ¿Seguir?')) return;
-    if(m.duplicada && !sinSumar(m.duplicada) && m.sumarStock && !confirm('Esta factura ya estaba registrada. Si su mercancía ya está en el inventario, se sumaría dos veces. ¿Sumar de todas formas?')) return;
+    if(m.modoDup === null){ toast('Dime si es otra página de la factura o la misma factura otra vez'); return; }
+    if(m.duplicada && !sinSumar(m.duplicada) && m.modoDup !== 'pagina' && m.sumarStock && !confirm('Esta factura ya estaba registrada. Si su mercancía ya está en el inventario, se sumaría dos veces. ¿Sumar de todas formas?')) return;
     if(!m.sumarStock && !m.actualizarCostos && activas.length && !confirm('No se van a actualizar costos ni sumar inventario; solo se guarda la factura en la carpeta. ¿Seguir?')) return;
 
     var cid = m.duplicada ? m.duplicada.id : nuevoId('compras');
@@ -2053,7 +2080,10 @@ setPersistence(fbAuth, browserLocalPersistence).catch(function(){});
     var datosCompra = { proveedor:String(cab.proveedor).trim(), numero:String(cab.numero||'').trim(), fecha:cab.fecha, total:Number(cab.total)||0,
       proveedorDatos: (function(d){ d = d || {}; return { nit:String(d.nit||'').trim(), telefono:String(d.telefono||'').trim(), direccion:String(d.direccion||'').trim(), ciudad:String(d.ciudad||'').trim(), correo:String(d.correo||'').trim() }; })(cab.datos),
       leidaConIA: !!m.porIA, modeloIA: m.modeloIA || '',
-      items:items, aplicada:{ costos:!!m.actualizarCostos, inventario:!!m.sumarStock, en:todayISO(), por:nombreUsuario() } };
+      items: m.modoDup==='pagina' ? (m.duplicada.items||[]).concat(items) : items,
+      paginas: m.modoDup==='pagina' ? (Number(m.duplicada.paginas)||1) + ((m.paginasURL && m.paginasURL.length) || 1) : ((m.paginasURL && m.paginasURL.length) || undefined),
+      aplicada:{ costos:!!m.actualizarCostos, inventario: m.modoDup==='pagina' ? true : !!m.sumarStock, en:todayISO(), por:nombreUsuario() } };
+    if(datosCompra.paginas === undefined) delete datosCompra.paginas;
     if(!m.duplicada){ datosCompra.creadoEn = todayISO(); datosCompra.partes = 0; datosCompra.notas = ''; }
     b.set(doc(fs, 'compras/'+cid), datosCompra, {merge:true}); ops++;
     if(ops > 480){ toast('La factura es muy larga (más de 200 productos). Divídela en dos.'); return; }
@@ -2069,7 +2099,27 @@ setPersistence(fbAuth, browserLocalPersistence).catch(function(){});
     if(subieron) partesMsg.push('📈 '+subieron+(subieron===1?' subió':' subieron')+' de precio');
     state.modal = null; render();
     toast('Factura guardada'+(partesMsg.length?(' · '+partesMsg.join(' · ')):''));
-    if(archivo && !(m.duplicada && m.duplicada.partes && /text\/plain/.test(archivo.type))){
+    if(m.modoDup==='pagina' && m.duplicada && m.duplicada.partes){
+      // otra página: se une con lo que ya estaba guardado en un solo PDF
+      var dupA = m.duplicada, nuevasURL = m.paginasURL;
+      (async function(){
+        var antes = [];
+        try{
+          var fAnt = await leerArchivoCompra(dupA);
+          if(/pdf/i.test(fAnt.type)) antes = await pdfAImagenes(new Uint8Array(await fAnt.arrayBuffer()), { escala:1.5 });
+          else if(/^image\//.test(fAnt.type)) antes = [await reducirImagen(fAnt, 2000, 0.85)];
+        }catch(eA){ console.warn(eA); }
+        if(!nuevasURL || !nuevasURL.length){
+          if(archivo && /pdf/i.test(archivo.type)) nuevasURL = await pdfAImagenes(new Uint8Array(await archivo.arrayBuffer()), { escala:1.5 });
+          else if(archivo && /^image\//.test(archivo.type)) nuevasURL = [await reducirImagen(archivo, 2000, 0.85)];
+          else nuevasURL = [];
+        }
+        var todas = antes.concat(nuevasURL);
+        if(!todas.length) return;
+        var unido = new File([await unirImagenesEnPDF(todas)], 'factura-compra-'+String(cab.numero||'').replace(/\W+/g,'')+'-'+todas.length+'pag.pdf', { type:'application/pdf' });
+        await guardarArchivoCompra(cid, unido);
+      })().catch(function(err){ toast(err && err.code==='archivo-grande' ? 'Se agregó la página, pero el archivo quedó muy grande para guardarlo (máx. ~6 MB).' : mensajeError(err)); });
+    } else if(archivo && !(m.duplicada && m.duplicada.partes && /text\/plain/.test(archivo.type))){
       guardarArchivoCompra(cid, archivo).catch(function(err){
         toast(err && err.code==='archivo-grande' ? 'La factura quedó registrada, pero el archivo es muy grande para guardarlo (máx. ~6 MB).' : mensajeError(err));
       });
@@ -3797,8 +3847,9 @@ setPersistence(fbAuth, browserLocalPersistence).catch(function(){});
         '<div id="zona-pegar" class="zona-pegar" contenteditable="true" data-ph="Toca aquí y elige «Pegar»"></div>'+
         (pm.error ? '<div class="small" style="color:var(--red);margin-top:8px;">'+esc(pm.error)+'</div>' : '')+
         '<button class="btn btn-primary btn-block" style="margin-top:12px;padding:13px;" data-action="pegar-compra-portapapeles">📋 Pegar lo que copié</button>'+
-        '<button class="btn btn-ghost btn-block" style="margin-top:8px;" data-action="elegir-archivo-compra">📎 Elegir archivo (PDF o foto)</button>'+
-        '<input id="compra-pegar-input" type="file" accept="application/pdf,image/*,text/plain" style="display:none;">'+
+        '<button class="btn btn-ghost btn-block" style="margin-top:8px;" data-action="elegir-archivo-compra">📎 Elegir archivo (PDF o fotos)</button>'+
+        '<div class="small muted" style="margin-top:6px;">Si la factura tiene varias páginas, selecciona todas las fotos a la vez: se leen como una sola factura.</div>'+
+        '<input id="compra-pegar-input" type="file" accept="application/pdf,image/*,text/plain" multiple style="display:none;">'+
         (tieneIA() ? '<div class="small muted" style="margin-top:12px;">🤖 Las fotos de facturas las lee la IA. Toma la foto derecha y con buena luz.</div>'
           : '<div class="small muted" style="margin-top:12px;">Si es una foto, se guarda en la carpeta pero los productos no se pueden leer. Para que la app lea fotos, activa la lectura con IA en Historial → Lectura de facturas con IA.</div>')+''+
         '<div class="row" style="margin-top:12px;"><button class="btn btn-ghost" style="flex:1" data-action="compra-solo-archivar">Solo archivar (sin productos)</button>'+
@@ -3887,7 +3938,16 @@ setPersistence(fbAuth, browserLocalPersistence).catch(function(){});
       }).join('');
       html = '<h3>Revisar factura de compra</h3>'+
         (sinSumar(rm2.duplicada) ? '<div class="small" style="background:rgba(43,140,255,.10);border:1px solid var(--blue);border-radius:10px;padding:10px;margin-bottom:12px;">Esta factura ya estaba guardada en la carpeta, pero sin sus productos. Al guardar se completa esa misma factura (no se crea otra).</div>' : '')+
-        (rm2.duplicada && !sinSumar(rm2.duplicada) ? '<div class="small" style="background:rgba(245,158,11,.12);border:1px solid var(--amber);border-radius:10px;padding:10px;margin-bottom:12px;">Esta factura ya estaba registrada'+
+        (rm2.modoDup !== undefined ? '<div class="small" style="background:rgba(245,158,11,.12);border:1px solid var(--amber);border-radius:10px;padding:10px;margin-bottom:12px;">'+
+          'La factura <strong>'+esc(rm2.duplicada.numero||'')+'</strong> de '+esc(rm2.duplicada.proveedor||'')+' ya está registrada con '+((rm2.duplicada.items||[]).length)+' producto(s). ¿Qué es esto que subiste?'+
+          '<div class="chips" style="margin-top:8px;flex-wrap:wrap;overflow:visible;">'+
+            '<button class="chip'+(rm2.modoDup==='pagina'?' active':'')+'" data-action="rc-dup" data-m="pagina">📄 Otra página de esa factura</button>'+
+            '<button class="chip'+(rm2.modoDup==='misma'?' active':'')+'" data-action="rc-dup" data-m="misma">🔁 La misma factura otra vez</button>'+
+          '</div>'+
+          (rm2.modoDup==='pagina' ? '<div style="margin-top:8px;">Se <strong>agregan</strong> los productos de esta página a la factura (sin borrar los que ya tenía), se suman al inventario y la foto queda junto a las otras páginas. Los renglones que ya estaban en la página anterior se marcan como repetidos.</div>' : '')+
+          (rm2.modoDup==='misma' ? '<div style="margin-top:8px;">Se reemplaza el registro de la factura. «Sumar al inventario» queda apagado para no contar dos veces.</div>' : '')+
+        '</div>' : '')+
+        (rm2.duplicada && !sinSumar(rm2.duplicada) && rm2.modoDup === undefined ? '<div class="small" style="background:rgba(245,158,11,.12);border:1px solid var(--amber);border-radius:10px;padding:10px;margin-bottom:12px;">Esta factura ya estaba registrada'+
           (rm2.duplicada.aplicada && rm2.duplicada.aplicada.inventario ? ' <strong>y su mercancía ya se sumó al inventario</strong>' : '')+
           '. «Sumar al inventario» quedó apagado para no contar dos veces; los costos sí se pueden actualizar.</div>' : '')+
         (rm2.porIA ? '<div class="small" style="background:rgba(43,140,255,.10);border:1px solid var(--blue);border-radius:10px;padding:10px;margin-bottom:12px;">🤖 Leída con IA'+(rm2.modeloIA?' ('+esc(String(rm2.modeloIA).replace(/:free$/,''))+')':'')+'. Revisa cantidades y precios antes de guardar: la IA se puede equivocar.</div>' : '')+
@@ -4499,6 +4559,27 @@ setPersistence(fbAuth, browserLocalPersistence).catch(function(){});
     else if(action==='pegar-compra-portapapeles'){ await pegarDesdePortapapeles(); }
     else if(action==='elegir-archivo-compra'){ var inpP = document.getElementById('compra-pegar-input'); if(inpP) inpP.click(); }
     else if(action==='aplicar-compra'){ aplicarCompra(); }
+    else if(action==='rc-dup' && state.modal && state.modal.type==='revisar-compra'){
+      var mD = state.modal, modo = t.getAttribute('data-m');
+      mD.modoDup = modo;
+      var previas = (mD.duplicada && mD.duplicada.items) || [];
+      mD.lineas.forEach(function(l){
+        var yaEstaba = previas.some(function(it){
+          return !it.repetida && it.cantidad === l.cantidad && Math.round(Number(it.precio)||0) === Math.round(Number(l.precio)||0) &&
+            ((it.codigo && l.codigo && String(it.codigo).toUpperCase() === String(l.codigo).toUpperCase()) || (!it.codigo && it.descripcion === l.descripcion));
+        });
+        if(modo==='pagina' && yaEstaba && !l.repetida){ l.repetida = true; l.repetidaPorPagina = true; l.productoAntes = l.productoId; l.productoId = 'ignorar'; l.origen = 'repetida'; }
+        if(modo!=='pagina' && l.repetidaPorPagina){ l.repetida = false; l.repetidaPorPagina = false; l.productoId = l.productoAntes; l.origen = ''; }
+      });
+      mD.sumarStock = modo==='pagina';
+      // total de la factura: el que traiga impreso esta página; si no trae, el anterior más lo nuevo de esta página
+      if(modo==='pagina'){
+        mD.totalAntes = mD.totalAntes != null ? mD.totalAntes : mD.cab.total;
+        var nuevoSub = mD.lineas.filter(function(l){ return !l.repetida; }).reduce(function(a, l){ return a + (Number(l.subtotal)||0); }, 0);
+        mD.cab.total = mD.totalLeido > 0 ? mD.totalLeido : (Number(mD.duplicada.total)||0) + nuevoSub;
+      } else if(mD.totalAntes != null){ mD.cab.total = mD.totalAntes; }
+      render({preservar:true});
+    }
     else if(action==='editar-compra'){
       var ce = state.compras.find(function(c){ return c.id===id; });
       if(ce){ state.modal = {type:'compra', compra:ce}; render(); }
@@ -5104,8 +5185,9 @@ setPersistence(fbAuth, browserLocalPersistence).catch(function(){});
       return;
     }
     if(e.target.id==='compra-pegar-input'){
-      var fp = e.target.files && e.target.files[0]; e.target.value = '';
-      if(fp) procesarEntradaCompra({file:fp});
+      var fps = Array.prototype.slice.call(e.target.files || []); e.target.value = '';
+      if(fps.length > 1) procesarEntradaCompra({ files:fps });
+      else if(fps[0]) procesarEntradaCompra({ file:fps[0] });
       return;
     }
     if(e.target.id==='sel-cliente'){

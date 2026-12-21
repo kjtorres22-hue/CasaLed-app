@@ -399,7 +399,9 @@ var PROMPT_FACTURA = 'Eres un asistente que lee facturas de compra colombianas (
   'En Colombia el punto separa miles y la coma los decimales ("1.530.000" = 1530000; "20,00" = 20). ' +
   'precio_unitario es el precio por unidad con IVA si la factura lo trae incluido. ' +
   'Incluye todos los renglones de productos, una sola vez cada uno (si una fila se repite por salto de página, no la dupliques). ' +
-  'Si un dato no aparece, deja "" o 0. No inventes datos.';
+  'Si un dato no aparece, deja "" o 0. No inventes datos. ' +
+  'Si recibes varias imágenes o páginas, son páginas de UNA MISMA factura: devuelve una sola factura con todos los renglones de todas las páginas, ' +
+  'sin repetir los que aparezcan dos veces (por ejemplo, un renglón que se repite al cambiar de hoja), y toma el total de la página donde aparezca.';
 
 function aBase64(bytes){
   var bin = '', paso = 0x8000;
@@ -407,10 +409,15 @@ function aBase64(bytes){
   return btoa(bin);
 }
 // datos: Uint8Array o ArrayBuffer · mime: image/jpeg, application/pdf…
+// partes: [{bytes, mime}] (una o varias páginas). Por compatibilidad también acepta (bytes, mime).
 export async function leerFacturaConIA(datos, mime, clave, modelo){
-  var bytes = datos instanceof Uint8Array ? datos : new Uint8Array(datos);
+  var partes = Array.isArray(datos) ? datos : [{ bytes:datos, mime:mime }];
+  var piezas = [{ text: PROMPT_FACTURA }].concat(partes.map(function(pz){
+    var b = pz.bytes instanceof Uint8Array ? pz.bytes : new Uint8Array(pz.bytes);
+    return { inline_data: { mime_type: pz.mime, data: aBase64(b) } };
+  }));
   var cuerpo = {
-    contents: [{ role:'user', parts: [ { text: PROMPT_FACTURA }, { inline_data: { mime_type: mime, data: aBase64(bytes) } } ] }],
+    contents: [{ role:'user', parts: piezas }],
     generationConfig: { responseMimeType: 'application/json' }
   };
   var r = await pedirGemini('models/' + encodeURIComponent(modelo) + ':generateContent', clave, {

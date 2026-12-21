@@ -622,3 +622,17 @@ export async function generarPedidoPDF(datos){
   pie();
   return pdf.salida();
 }
+
+// Une varias fotos (páginas de una misma factura de compra) en un solo PDF, una por hoja.
+export async function unirImagenesEnPDF(urls){
+  const pdf = new MiniPDF();
+  let primera = true;
+  for(const u of urls){
+    const img = await cargarImagenJPEG(u, 1800);
+    if(!img) continue;
+    if(!primera) pdf.addPage();
+    primera = false;
+    pdf.imageFit(img, 18, 18, PAGE_W - 36, PAGE_H - 36);
+  }
+  return pdf.salida();
+}
