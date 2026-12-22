@@ -1129,7 +1129,33 @@ setPersistence(fbAuth, browserLocalPersistence).catch(function(){});
     });
     enSegundoPlano(b.commit());
   }
-  // Garantía: el cliente devuelve el artículo dañado y queda con SALDO A FAVOR por su valor.
+  // Unidades disponibles de un producto (del color, si maneja colores)
+  function stockDeColor(p, color){
+    if(!p) return 0;
+    var n = (p.colores && p.colores.length) ? (p.stockPorColor||{})[color] : p.stock;
+    return Math.max(0, Number(n)||0);
+  }
+  // Garantía por CAMBIO: se entrega el mismo artículo (puede ser otro color). Descuenta la unidad nueva del
+  // inventario; no genera factura ni saldo a favor.
+  async function registrarGarantiaCambio(productoId, cantidad, clienteId, nota, color, colorCambio){
+    var p = productoById(productoId);
+    if(!p) return;
+    var c = clienteId ? clienteById(clienteId) : null;
+    var b = writeBatch(fs);
+    actualizarStock(b, p, -Number(cantidad), colorCambio);
+    b.set(doc(collection(fs,'movimientos')), {
+      tipo:'garantia', resolucion:'cambio', productoId:productoId, productoNombre:p.nombre+(color?(' - '+color):''), cantidad:Number(cantidad),
+      clienteId:clienteId||null, clienteNombre:c?c.nombre:null, nota:nota||'', fecha:todayISO(),
+      color:color||null, colorCambio:colorCambio||null, saldoFavor:0, delta:-Number(cantidad),
+      costoTotal:Math.round(costoSalida(p, cantidad, Number(p.stock)||0)),
+      usuarioId:state.auth.user.uid, usuarioNombre:nombreUsuario()
+    });
+    enSegundoPlano(b.commit());
+  }
+  function textoCambioGarantia(m){
+    return m.resolucion==='cambio' ? '🔄 Cambio por el mismo artículo'+(m.colorCambio && m.colorCambio!==m.color ? ' (se llevó '+m.colorCambio+')' : '') : '';
+  }
+  // Garantía por SALDO A FAVOR: el cliente devuelve el artículo dañado y queda con saldo por su valor.
   // No toca el inventario: el cambio se hace con la factura siguiente (ahí sale lo que se lleve y se descuenta el saldo).
   async function registrarGarantia(productoId, cantidad, clienteId, nota, color, valorUnit){
     var p = productoById(productoId);
@@ -1138,7 +1164,7 @@ setPersistence(fbAuth, browserLocalPersistence).catch(function(){});
     var saldoG = Math.max(0, Math.round((Number(valorUnit)||0) * (Number(cantidad)||0)));
     var b = writeBatch(fs);
     b.set(doc(collection(fs,'movimientos')), {
-      tipo:'garantia', productoId:productoId, productoNombre:p.nombre+(color?(' - '+color):''), cantidad:Number(cantidad),
+      tipo:'garantia', resolucion:'saldo', productoId:productoId, productoNombre:p.nombre+(color?(' - '+color):''), cantidad:Number(cantidad),
       clienteId:clienteId||null, clienteNombre:c?c.nombre:null, nota:nota||'', fecha:todayISO(),
       valorUnitario:Math.round(Number(valorUnit)||0), saldoFavor:saldoG, delta:0,
       usuarioId:state.auth.user.uid, usuarioNombre:nombreUsuario()
@@ -3116,6 +3142,7 @@ setPersistence(fbAuth, browserLocalPersistence).catch(function(){});
           '<span class="badge badge-garantia">-'+m.cantidad+'</span>'+
         '</div>'+
         (m.clienteNombre ? '<div class="small" style="margin-top:3px;">👤 <strong>'+esc(m.clienteNombre)+'</strong>'+(m.saldoFavor ? ' · <span style="color:var(--green);font-weight:700;">💰 '+fmtCOP(m.saldoFavor)+' a favor</span>' : '')+'</div>' : '')+
+        (m.resolucion==='cambio' ? '<div class="small" style="margin-top:3px;color:var(--blue);font-weight:700;">'+esc(textoCambioGarantia(m))+'</div>' : '')+
         '<div class="small muted" style="margin-top:3px;">'+fmtFecha(m.fecha)+(m.nota?(' · '+esc(m.nota)):'')+'</div>'+
       '</div>';
     }).join('') : '<div class="empty">No se han registrado garantías.</div>';
@@ -3432,7 +3459,7 @@ setPersistence(fbAuth, browserLocalPersistence).catch(function(){});
       return '<div class="list-item"><div class="row between">'+
         '<div><span class="badge '+badgeClass+'">'+(etiquetaMov[m.tipo]||m.tipo)+'</span> <span class="product-name" style="margin-left:6px;">'+esc(m.productoNombre)+'</span></div>'+
         '<span class="mono" style="font-weight:700;">'+signo+(m.tipo==='ajuste'?Math.abs(Number(m.delta)||0):m.cantidad)+'</span>'+
-        '</div><div class="small muted" style="margin-top:3px;">'+fmtFecha(m.fecha)+(m.clienteNombre?(' · '+esc(m.clienteNombre)):'')+(m.nota?(' · '+esc(m.nota)):'')+'</div></div>';
+        '</div><div class="small muted" style="margin-top:3px;">'+fmtFecha(m.fecha)+(m.clienteNombre?(' · '+esc(m.clienteNombre)):'')+(m.resolucion==='cambio'?(' · '+esc(textoCambioGarantia(m))):'')+(m.nota?(' · '+esc(m.nota)):'')+'</div></div>';
     }).join('') : '<div class="empty">Sin movimientos.</div>');
 
     // Todo el historial se ve por ruta (sin opción "Todas")
@@ -4270,12 +4297,35 @@ setPersistence(fbAuth, browserLocalPersistence).catch(function(){});
         '</select></div>'+
         (gSel && gSel.colores && gSel.colores.length ?
           '<div class="field"><label>Color</label><select id="mg-color">'+
-            gSel.colores.map(function(c){return '<option value="'+esc(c)+'">'+esc(c)+' (stock '+((gSel.stockPorColor&&gSel.stockPorColor[c])||0)+')</option>';}).join('')+
+            gSel.colores.map(function(c){return '<option value="'+esc(c)+'"'+(c===state.modal.color?' selected':'')+'>'+esc(c)+' (stock '+((gSel.stockPorColor&&gSel.stockPorColor[c])||0)+')</option>';}).join('')+
           '</select></div>' : '')+
         '<div class="field"><label>Cantidad</label><input id="mg-cantidad" type="number" value="'+esc(state.modal.cantidad||'1')+'" min="1"></div>'+
+        '<label>¿Cómo se le responde al cliente?</label>'+
+        '<div class="chips" style="margin-bottom:10px;flex-wrap:wrap;">'+
+          '<button class="chip'+(state.modal.resolucion==='cambio'?' active':'')+'" data-action="mg-resolucion" data-r="cambio">🔄 Cambiar por el mismo</button>'+
+          '<button class="chip'+(state.modal.resolucion==='saldo'?' active':'')+'" data-action="mg-resolucion" data-r="saldo">💰 Saldo a favor</button>'+
+        '</div>'+
         (function(){
+          if(!state.modal.resolucion) return '';
           var pG = productoById(state.modal.selectedProductoId || (state.productos[0] && state.productos[0].id));
           var colorG = state.modal.color || (pG && pG.colores && pG.colores[0]) || null;
+          if(state.modal.resolucion==='cambio'){
+            var conCol = !!(pG && pG.colores && pG.colores.length);
+            var colC = conCol ? (state.modal.colorCambio || colorG) : null;
+            var hayC = stockDeColor(pG, colC), pideC = Math.max(1, Number(state.modal.cantidad)||1);
+            return (conCol ? '<div class="field"><label>Color que se le entrega</label><select id="mg-color-cambio">'+
+                pG.colores.map(function(c){return '<option value="'+esc(c)+'"'+(c===colC?' selected':'')+'>'+esc(c)+' (stock '+stockDeColor(pG, c)+')</option>';}).join('')+
+              '</select></div>' : '')+
+              (hayC >= pideC ?
+                '<div class="card" style="padding:10px 12px;margin-bottom:12px;border-color:var(--blue);">'+
+                  '<div class="small">Se le entrega <strong>'+pideC+' × '+esc(pG?pG.nombre:'')+(colC?(' - '+esc(colC)):'')+'</strong>.</div>'+
+                  '<div class="small muted">Se descuenta del inventario: quedan '+(hayC-pideC)+'. No genera factura ni saldo a favor.</div>'+
+                '</div>' :
+                '<div class="card" style="padding:10px 12px;margin-bottom:12px;border-color:var(--red);">'+
+                  '<div class="small" style="color:var(--red);font-weight:700;">No alcanza el stock para el cambio: hay '+hayC+' y se necesitan '+pideC+'.</div>'+
+                  '<button class="btn btn-sm btn-ghost" style="margin-top:8px;" data-action="mg-resolucion" data-r="saldo">💰 Dejarle saldo a favor</button>'+
+                '</div>');
+          }
           var ult = (gCli && pG) ? ultimoPrecioCliente(gCli, pG.id, colorG) : null;
           if(!state.modal.valorEditado) state.modal.valor = ult ? ult.precio : ((pG && Number(pG.costoVenta)) || 0);
           var cantG = Math.max(1, Number(state.modal.cantidad)||1);
@@ -5005,6 +5055,7 @@ setPersistence(fbAuth, browserLocalPersistence).catch(function(){});
     else if(action==='abrir-editar-producto'){ state.modal={type:'editar-producto', producto:productoById(id)}; render(); }
     else if(action==='abrir-entrada'){ state.modal={type:'entrada', productoId:id}; render(); }
     else if(action==='abrir-nueva-garantia'){ state.modal={type:'nueva-garantia', clienteId: state.selectedClienteId || ''}; render(); }
+    else if(action==='mg-resolucion' && state.modal){ state.modal.resolucion = t.getAttribute('data-r'); render({preservar:true}); }
     else if(action==='abrir-nuevo-gasto'){ state.modal={type:'nuevo-gasto'}; render(); }
     else if(action==='filtro-gasto-ruta'){ state.gastoFiltroRuta = t.getAttribute('data-ruta'); render(); }
     else if(action==='eliminar-gasto'){
@@ -5077,10 +5128,22 @@ setPersistence(fbAuth, browserLocalPersistence).catch(function(){});
       var cantG = Number(document.getElementById('mg-cantidad').value)||0;
       var cliId = document.getElementById('mg-cliente').value;
       var notaG = document.getElementById('mg-nota').value;
+      state.modal.nota = notaG; // para que un aviso no borre lo escrito
       var colorElG = document.getElementById('mg-color');
       var colorG = colorElG ? colorElG.value : null;
       if(!cliId){ toast('Elige el cliente que entrega la garantía'); var selC = document.getElementById('mg-cliente'); if(selC) selC.focus(); return; }
       if(!prodId || cantG<=0){ toast('Completa producto y cantidad'); return; }
+      if(!state.modal.resolucion){ toast('Elige: cambiar por el mismo o saldo a favor'); return; }
+      if(state.modal.resolucion==='cambio'){
+        cantG = Math.floor(cantG);
+        var colCambioEl = document.getElementById('mg-color-cambio');
+        var colCambio = colCambioEl ? colCambioEl.value : null;
+        if(cantG<=0){ toast('Cantidad inválida'); return; }
+        if(stockDeColor(productoById(prodId), colCambio) < cantG){ toast('No hay stock para el cambio: usa saldo a favor'); return; }
+        await registrarGarantiaCambio(prodId, cantG, cliId, notaG, colorG, colCambio);
+        state.modal=null; render(); toast('Garantía registrada · cambio por el mismo artículo');
+        return;
+      }
       var valorG = Math.round(Number(String((document.getElementById('mg-valor')||{}).value||'').replace(/[^0-9]/g,''))||0);
       if(!(valorG > 0)){ toast('Pon el valor del artículo (el de su factura)'); return; }
       var saldoNuevo = await registrarGarantia(prodId, cantG, cliId, notaG, colorG, valorG);
@@ -5309,7 +5372,7 @@ setPersistence(fbAuth, browserLocalPersistence).catch(function(){});
       if(mgC) state.modal.clienteId = mgC.value;
       if(mgN) state.modal.cantidad = mgN.value;
       if(mgT) state.modal.nota = mgT.value;
-      state.modal.selectedProductoId = e.target.value; state.modal.valorEditado = false; state.modal.color = null;
+      state.modal.selectedProductoId = e.target.value; state.modal.valorEditado = false; state.modal.color = null; state.modal.colorCambio = null;
       render();
     }
     else if(e.target.id==='mg-cliente' && state.modal && state.modal.type==='nueva-garantia'){
@@ -5317,7 +5380,12 @@ setPersistence(fbAuth, browserLocalPersistence).catch(function(){});
       if(mgN2) state.modal.cantidad = mgN2.value; if(mgT2) state.modal.nota = mgT2.value;
       state.modal.clienteId = e.target.value; state.modal.valorEditado = false; render();
     }
-    else if(e.target.id==='mg-color' && state.modal && state.modal.type==='nueva-garantia'){ state.modal.color = e.target.value; if(!state.modal.valorEditado) render({preservar:true}); }
+    else if(e.target.id==='mg-color' && state.modal && state.modal.type==='nueva-garantia'){ 
+      state.modal.color = e.target.value;
+      var mgCC = document.getElementById('mg-color-cambio'); if(mgCC && !state.modal.colorCambio) mgCC.value = e.target.value;
+      render({preservar:true});
+    }
+    else if(e.target.id==='mg-color-cambio' && state.modal && state.modal.type==='nueva-garantia'){ state.modal.colorCambio = e.target.value; render({preservar:true}); }
     else if(e.target.id==='bulk-foto-input'){
       var files = Array.prototype.slice.call(e.target.files||[]);
       if(!files.length) return;
