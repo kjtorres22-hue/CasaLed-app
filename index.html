@@ -1357,6 +1357,44 @@ setPersistence(fbAuth, browserLocalPersistence).catch(function(){});
   }
 
   // Guarda los cambios de una factura: ajusta el stock solo por la diferencia y deja registro en movimientos.
+  // ---------- PAGOS AL EDITAR UNA FACTURA ----------
+  function ventaEnEdicion(){ var e = state.editandoVenta; return e ? (state.ventas.find(function(v){ return v.id===e.id; }) || e) : null; }
+  function sumaAbonos(v){ return ((v && v.abonos)||[]).reduce(function(s2,a){ return s2+(Number(a.monto)||0); }, 0); }
+  // Lo que el cliente ya pagó del crédito después de la venta: no es parte del abono inicial.
+  function pagosDespuesEdicion(){
+    var v = ventaEnEdicion(); if(!v || state.checkoutPago!=='credito') return 0;
+    var sinRegistro = v.tipoPago==='credito' ? Math.max(0, (Number(v.total)||0) - (Number(v.abono)||0) - (Number(v.saldo)||0)) : 0;
+    return sumaAbonos(v) + sinRegistro;
+  }
+  // Abonos de la factura con el medio de pago corregido en la edición
+  function abonosEditados(v){
+    var m = state.editMedioAbonos || {};
+    return ((v && v.abonos)||[]).map(function(a, i){ return m[i] && m[i]!==a.medio ? Object.assign({}, a, {medio:m[i]}) : a; });
+  }
+  function htmlMedioPagoEdicion(){
+    var v = ventaEnEdicion(); if(!v) return '';
+    var credito = state.checkoutPago==='credito', med = state.checkoutMedio || 'efectivo';
+    var chip = function(activo, accion, extra, txt){ return '<button class="chip'+(activo?' active':'')+'" data-action="'+accion+'" '+extra+'>'+txt+'</button>'; };
+    var h = '';
+    if(!credito || Number(state.checkoutAbono) > 0){
+      h += '<label style="margin-top:12px;">'+(credito ? 'Medio de pago del abono inicial ('+fmtCOP(state.checkoutAbono)+')' : 'Medio de pago')+'</label>'+
+        '<div class="chips" style="flex-wrap:wrap;margin-bottom:4px;">'+
+          chip(med==='efectivo', 'set-medio-pago', 'data-medio="efectivo"', '💵 Efectivo')+
+          chip(med==='transferencia', 'set-medio-pago', 'data-medio="transferencia"', '📲 Transferencia')+
+          chip(med==='mixto', 'set-medio-pago', 'data-medio="mixto"', '💵+📲 Las dos')+
+        '</div>'+
+        (med==='mixto' ? '<div class="small muted">Cuánto fue por transferencia se pone en "Revisar cambios".</div>' : '');
+    }
+    if(credito) abonosEditados(v).forEach(function(a, i){
+      h += '<label style="margin-top:12px;">Abono del '+esc(new Date(a.fecha).toLocaleDateString('es-CO'))+' · '+fmtCOP(a.monto)+'</label>'+
+        '<div class="chips" style="flex-wrap:wrap;margin-bottom:4px;">'+
+          chip(a.medio!=='transferencia', 'edit-medio-abono', 'data-n="'+i+'" data-medio="efectivo"', '💵 Efectivo')+
+          chip(a.medio==='transferencia', 'edit-medio-abono', 'data-n="'+i+'" data-medio="transferencia"', '📲 Transferencia')+
+        '</div>';
+    });
+    return h || '<div class="small muted" style="margin-top:10px;">Es a crédito y todavía no tiene pagos.</div>';
+  }
+
   async function guardarEdicionVenta(clienteDirecto){
     var orig = state.editandoVenta; if(!orig) return;
     var items = asignarCostos(buildCartItems(), orig.items||[]);
@@ -1368,9 +1406,10 @@ setPersistence(fbAuth, browserLocalPersistence).catch(function(){});
     var tipoPago = state.checkoutPago || 'contado';
     var favOrig = Number(orig.saldoFavorAplicado)||0;
     var favE = Math.min(favOrig, total);
-    var cashE = tipoPago==='credito' ? Math.max(0, Math.min(total - favE, Number(state.checkoutAbono)||0)) : total - favE;
-    var abono = tipoPago==='credito' ? favE + cashE : total;
-    var saldo = Math.max(0, total - abono);
+    var vigente = ventaEnEdicion(), despuesE = pagosDespuesEdicion();
+    var cashE = tipoPago==='credito' ? Math.max(0, Math.min(total - favE - despuesE, Number(state.checkoutAbono)||0)) : total - favE;
+    var abono = tipoPago==='credito' ? favE + cashE + sumaAbonos(vigente) : total;
+    var saldo = tipoPago==='credito' ? Math.max(0, total - favE - cashE - despuesE) : 0;
 
     var delta = {};
     (orig.items||[]).forEach(function(it){ var k = claveItem(it); delta[k] = (delta[k]||0) - (Number(it.cantidad)||0); });
@@ -1425,6 +1464,7 @@ setPersistence(fbAuth, browserLocalPersistence).catch(function(){});
       editadoEn:fecha, editadoPor:nombreUsuario()
     };
     if(partesCompE) cambios.comprobantePartes = partesCompE.length;
+    if(vigente.abonos && vigente.abonos.length) cambios.abonos = abonosEditados(vigente);
     b.update(doc(fs, 'ventas/'+orig.id), cambios);
     // si la factura bajó de valor y no alcanzó a usar todo el saldo a favor, lo que sobra vuelve al cliente
     if(favOrig - favE > 0 && orig.clienteId) b.update(doc(fs, 'clientes/'+orig.clienteId), { saldoFavor: increment(favOrig - favE) });
@@ -2804,6 +2844,7 @@ setPersistence(fbAuth, browserLocalPersistence).catch(function(){});
       '<div class="card" style="border-color:var(--amber);background:var(--amber-dim);">'+
         '<div class="row between"><div><div class="product-name">✏️ Editando factura #'+state.editandoVenta.numero+'</div>'+
         '<div class="small muted">Cambia productos o cantidades. En "Revisar cambios" también cambias el cliente y si es contado o crédito.</div></div></div>'+
+        htmlMedioPagoEdicion()+
         '<div class="row" style="margin-top:10px;gap:8px;">'+
           '<button class="btn btn-primary" style="flex:1" data-action="abrir-revisar-factura">Revisar cambios</button>'+
           '<button class="btn btn-ghost" data-action="cancelar-edicion">Cancelar</button>'+
@@ -3665,8 +3706,9 @@ setPersistence(fbAuth, browserLocalPersistence).catch(function(){});
       var cfgRF = cfgEmpresa();
       var favRF = favorCheckout(totalRF);
       var porPagarRF = totalRF - favRF;
-      var cashRF = state.checkoutPago==='credito' ? Math.max(0, Math.min(porPagarRF, Number(state.checkoutAbono)||0)) : porPagarRF;
-      var pagoRF = {tipo: state.checkoutPago||'contado', abono: state.checkoutPago==='credito' ? favRF + cashRF : totalRF, favor: favRF, medio: state.checkoutMedio||'efectivo', comentarios:(state.checkoutComentarios||'').trim(),
+      var despuesRF = pagosDespuesEdicion(); // abonos hechos después de la venta (solo al editar un crédito)
+      var cashRF = state.checkoutPago==='credito' ? Math.max(0, Math.min(porPagarRF - despuesRF, Number(state.checkoutAbono)||0)) : porPagarRF;
+      var pagoRF = {tipo: state.checkoutPago||'contado', abono: state.checkoutPago==='credito' ? favRF + cashRF + despuesRF : totalRF, favor: favRF, medio: state.checkoutMedio||'efectivo', comentarios:(state.checkoutComentarios||'').trim(),
         montoEfectivo: montosPago(cashRF).montoEfectivo,
         montoTransferencia: montosPago(cashRF).montoTransferencia,
         vence: state.checkoutPago==='credito' ? fechaVencimiento(state.editandoVenta ? state.editandoVenta.fecha : todayISO(), state.checkoutPlazo || 8) : null};
@@ -3692,7 +3734,8 @@ setPersistence(fbAuth, browserLocalPersistence).catch(function(){});
             [8,15].map(function(d){ return '<button class="chip'+((state.checkoutPlazo||8)===d?' active':'')+'" data-action="set-plazo" data-dias="'+d+'">'+d+' días</button>'; }).join('')+
           '</div>'+
           '<div class="small" style="margin-bottom:10px;">Vence el <strong>'+esc(new Date(fechaVencimiento(state.editandoVenta ? state.editandoVenta.fecha : todayISO(), state.checkoutPlazo || 8)).toLocaleDateString('es-CO'))+'</strong></div>'+
-          '<div class="field"><label>Abono (pago inicial'+(favRF?', aparte del saldo a favor':'')+')</label><input id="rf-abono" type="number" min="0" max="'+porPagarRF+'" value="'+(state.checkoutAbono||0)+'" data-total="'+porPagarRF+'" data-real="'+totalRF+'" data-favor="'+favRF+'"></div>'+
+          '<div class="field"><label>Abono (pago inicial'+(favRF?', aparte del saldo a favor':'')+')</label><input id="rf-abono" type="number" min="0" max="'+Math.max(0, porPagarRF - despuesRF)+'" value="'+(state.checkoutAbono||0)+'" data-total="'+Math.max(0, porPagarRF - despuesRF)+'" data-despues="'+despuesRF+'" data-real="'+totalRF+'" data-favor="'+favRF+'"></div>'+
+          (despuesRF ? '<div class="small muted" style="margin-bottom:4px;">Después de la venta ya abonó '+fmtCOP(despuesRF)+' (aparte).</div>' : '')+
           '<div class="small muted" style="margin-bottom:10px;">Saldo pendiente: <strong id="rf-saldo">'+fmtCOP(saldoRF)+'</strong></div>'
           : '<div class="small muted" style="margin-bottom:10px;">Se registra como pagada de contado.</div>')+
         '<label>'+(state.checkoutPago==='credito' ? 'Medio de pago del abono' : 'Medio de pago')+'</label>'+
@@ -4956,7 +4999,8 @@ setPersistence(fbAuth, browserLocalPersistence).catch(function(){});
       (ve.items||[]).forEach(function(it){ var k = claveItem(it); state.cart[k] = (state.cart[k]||0) + (Number(it.cantidad)||0); });
       state.selectedClienteId = ve.clienteId || null;
       state.checkoutPago = ve.tipoPago || 'contado';
-      state.checkoutAbono = ve.tipoPago==='credito' ? Math.max(0, (Number(ve.abono)||0) - (Number(ve.saldoFavorAplicado)||0)) : 0;
+      state.checkoutAbono = ve.tipoPago==='credito' ? Math.max(0, (Number(ve.abono)||0) - (Number(ve.saldoFavorAplicado)||0) - sumaAbonos(ve)) : 0;
+      state.editMedioAbonos = {};
       state.checkoutComentarios = ve.comentarios || '';
       state.checkoutMedio = ve.medioPago || 'efectivo';
       state.checkoutTransf = ve.medioPago==='mixto' ? (Number(ve.montoTransferencia)||0) : 0;
@@ -5030,6 +5074,7 @@ setPersistence(fbAuth, browserLocalPersistence).catch(function(){});
     }
     else if(action==='set-plazo'){ state.checkoutPlazo = Number(t.getAttribute('data-dias')) || 8; render({preservar:true}); }
     else if(action==='filtro-municipio'){ var mF = t.getAttribute('data-m'); state.filtroMunicipio = mF || null; render({preservar:true}); }
+    else if(action==='edit-medio-abono'){ state.editMedioAbonos = state.editMedioAbonos || {}; state.editMedioAbonos[t.getAttribute('data-n')] = t.getAttribute('data-medio'); render({preservar:true}); }
     else if(action==='set-medio-pago'){ state.checkoutMedio = t.getAttribute('data-medio'); render({preservar:true}); }
     else if(action==='quitar-comprobante'){ state.checkoutComprobante = null; render({preservar:true}); }
     else if(action==='set-tipo-pago'){
@@ -5263,7 +5308,7 @@ setPersistence(fbAuth, browserLocalPersistence).catch(function(){});
       var clienteRF = clienteCheckout();
       var cfgRF = cfgEmpresa();
       var previewEl = document.getElementById('rf-preview');
-      if(previewEl) previewEl.textContent = textoFactura('(sin asignar)', clienteRF, itemsRF, totalReal, cfgRF, {tipo:'credito', abono:favA + abono, favor:favA, medio:state.checkoutMedio||'efectivo', comentarios:(state.checkoutComentarios||'').trim(),
+      if(previewEl) previewEl.textContent = textoFactura('(sin asignar)', clienteRF, itemsRF, totalReal, cfgRF, {tipo:'credito', abono:favA + abono + (Number(e.target.getAttribute('data-despues'))||0), favor:favA, medio:state.checkoutMedio||'efectivo', comentarios:(state.checkoutComentarios||'').trim(),
         vence: fechaVencimiento(state.editandoVenta ? state.editandoVenta.fecha : todayISO(), state.checkoutPlazo || 8)});
     }
   });
