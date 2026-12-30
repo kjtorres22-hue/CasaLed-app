@@ -293,7 +293,7 @@ import {
 } from 'https://www.gstatic.com/firebasejs/10.14.1/firebase-auth.js';
 import {
   initializeFirestore, persistentLocalCache, persistentMultipleTabManager, connectFirestoreEmulator,
-  collection, doc, query, orderBy, limit, onSnapshot, getDoc, getDocs, setDoc, updateDoc, deleteDoc,
+  collection, doc, query, orderBy, limit, where, onSnapshot, getDoc, getDocs, setDoc, updateDoc, deleteDoc,
   writeBatch, runTransaction, increment, FieldPath
 } from 'https://www.gstatic.com/firebasejs/10.14.1/firebase-firestore.js';
 
@@ -313,7 +313,7 @@ setPersistence(fbAuth, browserLocalPersistence).catch(function(){});
 
   var state = {
     ready:false, dbOk:null, servidor:{}, enDespachos:false, jornadaSelId:null,
-    cotizaciones:[], cotizando:false, guardadoVenta:null, guardadoCot:null, cotFacturando:null,
+    cotizaciones:[], deudas:[], deudRuta:'todas', deudBuscar:'', checkoutFlete:'', checkoutFleteMedio:'efectivo', cotizando:false, guardadoVenta:null, guardadoCot:null, cotFacturando:null,
     productos:[], clientes:[], rutas:[], movimientos:[], ventas:[], gastos:[], config:null,
     activeTab:'vender',
     cart:{}, // productoId -> cantidad
@@ -593,6 +593,11 @@ setPersistence(fbAuth, browserLocalPersistence).catch(function(){});
       state.encargos = snap.docs.map(function(d){ return Object.assign({id:d.id}, d.data()); });
       render({preservar:true});
     }, function(){ state.encargos = []; });
+    // todas las facturas que deben, aunque sean viejas (las últimas 300 no alcanzan para cobrar)
+    unsub.push(onSnapshot(query(collection(fs, 'ventas'), where('saldo', '>', 0)), function(qs){
+      state.deudas = qs.docs.map(function(d){ return Object.assign({ id:d.id }, d.data()); });
+      render({preservar:true});
+    }, function(e){ console.error(e); }));
     db.collection('cotizaciones').orderBy('fecha','desc').limit(200).onSnapshot(function(snap){
       state.cotizaciones = snap.docs.map(function(d){ return Object.assign({id:d.id}, d.data()); });
       render({preservar:true});
@@ -785,12 +790,19 @@ setPersistence(fbAuth, browserLocalPersistence).catch(function(){});
       });
     });
     r.productos = Object.keys(porProd).map(function(k){ return porProd[k]; }).sort(function(a,b){ return b.cantidad-a.cantidad; });
-    gastos.forEach(function(g){ r.totalGastos += Number(g.monto)||0; r.gastos.push({concepto:g.concepto, monto:Number(g.monto)||0, nota:g.nota||''}); });
+    r.gastosTransferencia = 0;
+    gastos.forEach(function(g){
+      r.totalGastos += Number(g.monto)||0;
+      if(g.medio==='transferencia') r.gastosTransferencia += Number(g.monto)||0;
+      r.gastos.push({concepto:g.concepto, monto:Number(g.monto)||0, nota:g.nota||'', medio:g.medio||''});
+    });
+    r.gastosEfectivo = r.totalGastos - r.gastosTransferencia;
     r.recibido = r.contado + r.abonos;
     // los gastos de ruta se pagan en efectivo; lo que llegó por transferencia ya está en la cuenta
     // la base que se le dio al vendedor para las devueltas también se devuelve
     r.base = Number(j.base)||0;
-    r.efectivoNeto = r.efectivo + r.sinMedio - r.totalGastos + r.base;
+    // solo los gastos pagados en efectivo salen de la caja (un flete pagado por transferencia no)
+    r.efectivoNeto = r.efectivo + r.sinMedio - r.gastosEfectivo + r.base;
     r.totalCobrado = r.recibido + r.cobradoDespues;
     return r;
   }
@@ -833,7 +845,7 @@ setPersistence(fbAuth, browserLocalPersistence).catch(function(){});
       L.push('  💵 Efectivo: '+fmtCOP((r.efectivo||0)+(r.sinMedio||0))+(r.sinMedio?(' (incluye '+fmtCOP(r.sinMedio)+' sin medio registrado)'):''));
       L.push('  📲 Transferencia: '+fmtCOP(r.transferencia||0));
     }
-    L.push('Gastos: '+fmtCOP(r.totalGastos));
+    L.push('Gastos: '+fmtCOP(r.totalGastos)+(r.gastosTransferencia ? ' ('+fmtCOP(r.gastosTransferencia)+' por transferencia)' : ''));
     if(r.base) L.push('Base para devueltas: '+fmtCOP(r.base));
     if(r.saldoFavor) L.push('Pagado con saldo a favor (garantías): '+fmtCOP(r.saldoFavor));
     L.push('*Efectivo a entregar: '+fmtCOP(r.efectivoNeto)+'*');
@@ -1342,6 +1354,9 @@ setPersistence(fbAuth, browserLocalPersistence).catch(function(){});
       state.checkoutTransf = 0; state.checkoutComprobante = null;
       state.checkoutPlazo = 8;
       state.checkoutComentarios = '';
+      var fleteV = Math.round(Number(String(state.checkoutFlete||'').replace(/[^0-9]/g,''))||0);
+      if(fleteV > 0 && esJornadaDespachos(jornadaVenta)) guardarFlete(Object.assign({ id:ventaRef.id }, ventaDoc), fleteV, state.checkoutFleteMedio || 'efectivo', null);
+      state.checkoutFlete = ''; state.checkoutFleteMedio = 'efectivo';
       if(state.cotFacturando){
         var cotHecha = state.cotFacturando;
         enSegundoPlano(updateDoc(doc(fs, 'cotizaciones/'+cotHecha.id), { estado:'facturada', ventaId:ventaRef.id, ventaNumero:numero, facturadaEn:fecha, facturadaPor:nombreUsuario() }));
@@ -1629,9 +1644,94 @@ setPersistence(fbAuth, browserLocalPersistence).catch(function(){});
     return v.fechaVencimiento || fechaVencimiento(v.fecha, v.plazoCredito || 8);
   }
   // ---------- COBROS: créditos que llegaron a la fecha máxima de pago sin pagar ----------
+  // Todas las facturas que deben: las que trae la consulta de deudas más lo que se acaba de cambiar en este celular
+  // ---------- FLETES DE DESPACHOS (los asume Casa LED: son gasto, nunca se le cobran al cliente) ----------
+  function esVentaDespachos(v){ return !!(v && (esRutaDespachos(v.rutaId) || String(v.jornadaId||'').indexOf('despachos-')===0)); }
+  function fleteDe(ventaId){ return state.gastos.find(function(g){ return g.ventaId===ventaId && g.tipo==='flete'; }) || null; }
+  function guardarFlete(venta, monto, medio, existente){
+    monto = Math.round(Number(monto)||0);
+    if(existente){
+      if(!(monto > 0)){ enSegundoPlano(deleteDoc(doc(fs, 'gastos/'+existente.id))); state.gastos = state.gastos.filter(function(g){ return g.id!==existente.id; }); return null; }
+      var cambiosF = { monto:monto, medio:medio };
+      if(state.isAdmin){ enSegundoPlano(updateDoc(doc(fs, 'gastos/'+existente.id), cambiosF)); Object.assign(existente, cambiosF); return existente; }
+      // el vendedor no puede editar gastos: se borra el suyo y se crea de nuevo
+      enSegundoPlano(deleteDoc(doc(fs, 'gastos/'+existente.id)));
+      state.gastos = state.gastos.filter(function(g){ return g.id!==existente.id; });
+    }
+    if(!(monto > 0)) return null;
+    // el flete se paga cuando se envía: va al Despachos del mes en que se paga (ahí sale la plata)
+    var jF = asegurarJornada(jornadaDespachosMes());
+    var refF = doc(collection(fs, 'gastos'));
+    var g = { tipo:'flete', concepto:'Flete · factura #'+venta.numero+' · '+(venta.clienteNombre||''), monto:monto, medio:medio||'efectivo',
+      ventaId:venta.id, ventaNumero:venta.numero, clienteNombre:venta.clienteNombre||'',
+      jornadaId: jF ? jF.id : null, rutaId: jF ? jF.rutaId : (venta.rutaId||null), rutaNombre: jF ? jF.rutaNombre : (venta.rutaNombre||''),
+      nota:'', fecha:todayISO(), creadoPor:state.auth.user.uid, creadoPorNombre:nombreUsuario() };
+    enSegundoPlano(setDoc(refF, g));
+    var hecho = Object.assign({ id:refF.id }, g);
+    state.gastos = [hecho].concat(state.gastos);
+    return hecho;
+  }
+  function ventaPorId(id){ return state.ventas.find(function(v){ return v.id===id; }) || (state.deudas||[]).find(function(v){ return v.id===id; }) || null; }
+  function deudasTodas(){
+    var porId = {};
+    (state.deudas||[]).forEach(function(v){ porId[v.id] = v; });
+    state.ventas.forEach(function(v){ if((Number(v.saldo)||0) > 0) porId[v.id] = v; else if(porId[v.id]) delete porId[v.id]; });
+    return Object.keys(porId).map(function(k){ return porId[k]; }).filter(function(v){ return (Number(v.saldo)||0) > 0; });
+  }
+  // Una sola lista de deudores: se filtra por ruta (o todas), los más atrasados primero, con buscador
+  function renderDeudores(){
+    var todas = deudasTodas();
+    var porRuta = {};
+    todas.forEach(function(v){ var k = v.rutaId && rutaById(v.rutaId) ? v.rutaId : '__sin__'; porRuta[k] = (porRuta[k]||0) + (Number(v.saldo)||0); });
+    var sel = state.deudRuta || 'todas';
+    if(sel!=='todas' && !porRuta[sel]) sel = 'todas';
+    var q = String(state.deudBuscar||'').trim().toLowerCase();
+    var hoy = fechaLocalISO(new Date().toISOString());
+    var lista = todas.filter(function(v){
+      var k = v.rutaId && rutaById(v.rutaId) ? v.rutaId : '__sin__';
+      return (sel==='todas' || k===sel) && (!q || String(v.clienteNombre||'').toLowerCase().indexOf(q) > -1 || String(v.numero)===q);
+    }).sort(function(a,b){
+      var va = vencimientoDe(a) || a.fecha, vb = vencimientoDe(b) || b.fecha;
+      return String(va).localeCompare(String(vb));
+    });
+    var totalSel = lista.reduce(function(s2,v){ return s2+(Number(v.saldo)||0); },0);
+    var chips = '<div class="chips">'+
+      '<button class="chip'+(sel==='todas'?' active':'')+'" data-action="deud-ruta" data-ruta="todas">Todas las rutas · '+fmtCOP(todas.reduce(function(s2,v){ return s2+(Number(v.saldo)||0); },0))+'</button>'+
+      state.rutas.filter(function(r){ return porRuta[r.id]; }).map(function(r){
+        return '<button class="chip'+(sel===r.id?' active':'')+'" data-action="deud-ruta" data-ruta="'+r.id+'">'+esc(r.nombre)+' · '+fmtCOP(porRuta[r.id])+'</button>';
+      }).join('')+
+      (porRuta.__sin__ ? '<button class="chip'+(sel==='__sin__'?' active':'')+'" data-action="deud-ruta" data-ruta="__sin__">Sin ruta · '+fmtCOP(porRuta.__sin__)+'</button>' : '')+
+    '</div>';
+    var filas = lista.length ? lista.map(function(v){
+      var venc = vencimientoDe(v), vencISO = venc ? fechaLocalISO(venc) : '';
+      var dias = vencISO ? Math.round((new Date(hoy+'T12:00:00') - new Date(vencISO+'T12:00:00')) / 86400000) : null;
+      var r = rutaById(v.rutaId);
+      return '<div class="list-item"><div class="row between">'+
+        '<div style="min-width:0;"><span class="product-name">'+esc(v.clienteNombre)+'</span>'+
+          ' <span class="badge" style="background:var(--panel-2);color:var(--muted);white-space:nowrap;">'+esc(r ? r.nombre : (v.rutaNombre || 'Sin ruta'))+'</span>'+
+          '<div class="small muted">Factura #'+v.numero+' · '+fmtFecha(v.fecha)+'</div>'+
+          (vencISO ? '<div class="small" style="'+(dias > 0 ? 'color:var(--red);font-weight:700;' : (dias === 0 ? 'color:var(--amber);font-weight:700;' : ''))+'">'+
+            (dias > 0 ? '⚠️ Vencida hace '+dias+' día'+(dias===1?'':'s') : (dias === 0 ? 'Vence hoy' : 'Vence el '+new Date(vencISO+'T12:00:00').toLocaleDateString('es-CO')))+'</div>' : '')+
+        '</div>'+
+        '<div style="text-align:right;flex-shrink:0;">'+
+          '<div class="mono" style="font-weight:700;color:var(--red);">'+fmtCOP(v.saldo)+'</div>'+
+          '<div class="row" style="justify-content:flex-end;margin-top:4px;">'+
+            '<button class="btn btn-sm btn-primary" data-action="abrir-abono" data-id="'+v.id+'">Abonar</button>'+
+            (state.isAdmin ? '<button class="btn btn-sm btn-ghost" data-action="marcar-pagado" data-id="'+v.id+'">Pagado</button>' : '')+
+          '</div>'+
+        '</div>'+
+      '</div>'+
+      ((v.abonos && v.abonos.length) ? '<div class="small muted" style="margin-top:4px;">Abonos: '+v.abonos.map(function(a){ return esc(new Date(a.fecha).toLocaleDateString('es-CO'))+' '+fmtCOP(a.monto)+' '+(a.medio==='transferencia'?'📲':'💵'); }).join(' · ')+'</div>' : '')+
+      '</div>';
+    }).join('') : '<div class="empty" style="padding:16px;">'+(q ? 'Nadie con ese nombre debe.' : 'Nadie debe'+(sel==='todas' ? '' : ' en esta ruta')+'.')+'</div>';
+    return chips+
+      '<div class="field" style="margin:6px 0 8px;"><input id="deud-buscar" type="search" placeholder="🔍 Buscar cliente o número de factura" value="'+esc(state.deudBuscar||'')+'"></div>'+
+      '<div class="small muted" style="margin-bottom:6px;">'+lista.length+' factura(s) · <strong class="mono" style="color:var(--red);">'+fmtCOP(totalSel)+'</strong> por cobrar · primero las más atrasadas</div>'+
+      '<div class="card">'+filas+'</div>';
+  }
   function cobrosPendientes(){
     var hoy = fechaLocalISO(new Date().toISOString());
-    return state.ventas.filter(function(v){
+    return deudasTodas().filter(function(v){
       if(v.tipoPago!=='credito' || !((Number(v.saldo)||0) > 0)) return false;
       var venc = vencimientoDe(v); return venc && fechaLocalISO(venc) <= hoy;
     }).sort(function(a,b){ return String(vencimientoDe(a)).localeCompare(String(vencimientoDe(b))); });
@@ -2622,12 +2722,13 @@ setPersistence(fbAuth, browserLocalPersistence).catch(function(){});
       '<div style="flex:1;background:rgba(34,197,94,.10);border:1px solid var(--green);border-radius:10px;padding:8px 10px;">'+
         '<div class="small muted">💵 Efectivo a entregar</div>'+
         '<div class="mono" style="font-size:20px;font-weight:800;color:var(--green);">'+fmtCOP(rj.efectivoNeto)+'</div>'+
-        '<div class="small muted">Recibido '+fmtCOP(efectivo)+(rj.base ? ' + base '+fmtCOP(rj.base) : '')+(rj.totalGastos ? ' − gastos '+fmtCOP(rj.totalGastos) : '')+'</div>'+
+        '<div class="small muted">Recibido '+fmtCOP(efectivo)+(rj.base ? ' + base '+fmtCOP(rj.base) : '')+(rj.gastosEfectivo ? ' − gastos '+fmtCOP(rj.gastosEfectivo) : '')+'</div>'+
       '</div>'+
       '<div style="flex:0 0 38%;border:1px solid var(--border);border-radius:10px;padding:8px 10px;">'+
         '<div class="small muted">📲 Transferencias</div>'+
         '<div class="mono" style="font-size:16px;font-weight:700;">'+fmtCOP(rj.transferencia||0)+'</div>'+
         (rj.credito ? '<div class="small muted">Crédito '+fmtCOP(rj.saldoPendiente)+'</div>' : '')+
+        (rj.gastosTransferencia ? '<div class="small muted">Gastos/fletes pagados por transf. '+fmtCOP(rj.gastosTransferencia)+'</div>' : '')+
       '</div>'+
     '</div>';
   }
@@ -3571,21 +3672,8 @@ setPersistence(fbAuth, browserLocalPersistence).catch(function(){});
     var gastosRuta = state.gastos.filter(function(g){ return enRuta(g.rutaId) && enMes(g.fecha); });
     var jornadasRuta = state.jornadas.filter(function(j){ return enRuta(j.rutaId) && j.estado!=='fusionada' && (j.mes ? (mesH==='todos' || j.mes===mesH) : enMes(j.iniciadaEn)); });
 
-    var deudores = ventasTodasRuta.filter(function(v){ return v.tipoPago==='credito' && (Number(v.saldo)||0) > 0; });
-    var totalDeuda = deudores.reduce(function(s,v){return s+(Number(v.saldo)||0);},0);
-    var deudoresHtml = deudores.length ? deudores.map(function(v){
-      return '<div class="list-item"><div class="row between">'+
-        '<div><span class="product-name">'+esc(v.clienteNombre)+'</span>'+
-          '<div class="small muted">Factura #'+v.numero+' · '+fmtFecha(v.fecha)+'</div></div>'+
-        '<div class="row">'+
-          '<span class="mono" style="font-weight:700;color:var(--red);">'+fmtCOP(v.saldo)+'</span>'+
-          '<button class="btn btn-sm btn-primary" data-action="abrir-abono" data-id="'+v.id+'">Abonar</button>'+
-          (state.isAdmin ? '<button class="btn btn-sm btn-ghost" data-action="marcar-pagado" data-id="'+v.id+'">Marcar pagado</button>' : '')+
-        '</div>'+
-      '</div>'+
-      ((v.abonos && v.abonos.length) ? '<div class="small muted" style="margin-top:4px;">Abonos: '+v.abonos.map(function(a){ return esc(new Date(a.fecha).toLocaleDateString('es-CO'))+' '+fmtCOP(a.monto)+' '+(a.medio==='transferencia'?'📲':'💵')+(a.por?(' ('+esc(a.por)+')'):''); }).join(' · ')+'</div>' : '')+
-      '</div>';
-    }).join('') : '<div class="empty" style="padding:16px;">Nadie debe en esta ruta.</div>';
+    var totalDeuda = deudasTodas().filter(function(v){ return enRuta(v.rutaId); }).reduce(function(s2,v){ return s2+(Number(v.saldo)||0); },0);
+    var deudoresHtml = renderDeudores();
 
     var facturasHtml = ventasRuta.length ? ventasRuta.map(function(v){
       return '<div class="list-item"><div class="row between">'+
@@ -3594,6 +3682,7 @@ setPersistence(fbAuth, browserLocalPersistence).catch(function(){});
           '<span class="mono" style="font-weight:700;">'+fmtCOP(v.total)+'</span>'+
           (v.comprobantePartes ? '<button class="btn btn-sm btn-ghost" data-action="ver-comprobante" data-id="'+v.id+'" title="Comprobante">🧾</button>' : '')+
           '<button class="btn btn-sm btn-ghost" data-action="ver-pdf" data-id="'+v.id+'">👁 Ver</button>'+
+          (esVentaDespachos(v) ? '<button class="btn btn-sm btn-ghost" data-action="abrir-flete" data-id="'+v.id+'" title="Flete">🚚'+(fleteDe(v.id)?' ✓':'')+'</button>' : '')+
           '<button class="btn btn-sm btn-ghost" data-action="ver-factura" data-id="'+v.id+'">Enviar</button>'+
         '</div>'+
       '</div></div>';
@@ -3602,8 +3691,8 @@ setPersistence(fbAuth, browserLocalPersistence).catch(function(){});
     var totalGastosF = gastosRuta.reduce(function(s,g){return s+(Number(g.monto)||0);},0);
     var gastosHistHtml = gastosRuta.length ? gastosRuta.map(function(g){
       return '<div class="list-item"><div class="row between">'+
-        '<div><span class="product-name">'+esc(g.concepto)+'</span>'+
-          '<div class="small muted">'+fmtFecha(g.fecha)+(g.creadoPorNombre?(' · '+esc(g.creadoPorNombre)):'')+(g.nota?(' · '+esc(g.nota)):'')+'</div></div>'+
+        '<div><span class="product-name">'+(g.tipo==='flete'?'🚚 ':'')+esc(g.concepto)+'</span>'+
+          '<div class="small muted">'+fmtFecha(g.fecha)+(g.medio==='transferencia'?' · 📲 transferencia':(g.medio==='efectivo'?' · 💵 efectivo':''))+(g.creadoPorNombre?(' · '+esc(g.creadoPorNombre)):'')+(g.nota?(' · '+esc(g.nota)):'')+'</div></div>'+
         '<div class="row">'+
           '<span class="mono" style="font-weight:700;color:var(--red);">'+fmtCOP(g.monto)+'</span>'+
           (state.isAdmin ? '<button class="btn btn-sm btn-ghost" data-action="editar-gasto" data-id="'+g.id+'">✎</button>' : '')+
@@ -3629,15 +3718,17 @@ setPersistence(fbAuth, browserLocalPersistence).catch(function(){});
     var totalVendidoRuta = ventasRuta.reduce(function(s,v){ return s+(Number(v.total)||0); },0);
 
     return (state.isAdmin ? '<button class="btn btn-primary btn-block" style="margin-bottom:12px;" data-action="abrir-cierre-mes">📊 Cierre por mes (todas las rutas)</button>' : '')+
+      '<div class="row between" style="margin:4px 0 10px;"><h2 class="section-title" style="margin:0;">Deudores</h2>'+
+        (state.isAdmin ? (function(){ var nC = cobrosPendientes().length; return '<button class="btn btn-sm '+(nC?'btn-primary':'btn-ghost')+'" data-action="abrir-cobros">🔔 Cobros pendientes'+(nC?(' ('+nC+')'):'')+'</button>'; })() : '')+'</div>'+
+      deudoresHtml+
+      '<h2 class="section-title" style="margin-top:22px;">Ventas por ruta</h2>'+
       rutaChips+mesChips+
       '<div class="kpi-grid">'+
         '<div class="kpi"><div class="num mono">'+fmtCOP(totalVendidoRuta)+'</div><div class="lbl">Facturado en '+esc(nombreMes(mesH))+' · '+ventasRuta.length+' factura(s)</div></div>'+
         '<div class="kpi"><div class="num mono" style="color:var(--red)">'+fmtCOP(totalDeuda)+'</div><div class="lbl">Deben en '+esc(nombreRutaHist)+' (todos los meses)</div></div>'+
       '</div>'+
       '<h2 class="section-title">Salidas a ruta</h2><div class="card">'+jornadasHtml+'</div>'+
-      '<div class="row between" style="margin:18px 0 10px;"><h2 class="section-title" style="margin:0;">Deudores</h2>'+
-        (state.isAdmin ? (function(){ var nC = cobrosPendientes().length; return '<button class="btn btn-sm '+(nC?'btn-primary':'btn-ghost')+'" data-action="abrir-cobros">🔔 Cobros pendientes'+(nC?(' ('+nC+')'):'')+'</button>'; })() : '')+'</div>'+
-      '<div class="card">'+deudoresHtml+'</div>'+
+
       (function(){
         // Créditos ya pagados, con cada pago y su imagen
         var pagadas = ventasTodasRuta.filter(function(v){ return v.tipoPago==='credito' && !((Number(v.saldo)||0) > 0); })
@@ -3806,6 +3897,16 @@ setPersistence(fbAuth, browserLocalPersistence).catch(function(){});
             '<input id="rf-comprobante" type="file" accept="image/*"></div>' : '')+
         '<div class="field"><label>Comentarios (opcional, salen en la factura)</label>'+
           '<textarea id="rf-comentarios" rows="3" placeholder="Ej: se entrega el viernes, cambio pendiente de 2 direccionales…">'+esc(state.checkoutComentarios||'')+'</textarea></div>'+
+        (!state.editandoVenta && esJornadaDespachos(miJornada()) ?
+          '<div class="card" style="padding:10px 12px;margin-top:10px;">'+
+            '<div class="field" style="margin-bottom:6px;"><label>🚚 Flete que asumimos (opcional)</label>'+
+              '<input id="rf-flete" type="text" inputmode="numeric" placeholder="Si aún no lo sabes, déjalo vacío" value="'+esc(state.checkoutFlete||'')+'"></div>'+
+            '<div class="chips">'+
+              '<button class="chip'+((state.checkoutFleteMedio||'efectivo')==='efectivo'?' active':'')+'" data-action="rf-flete-medio" data-m="efectivo">💵 Efectivo</button>'+
+              '<button class="chip'+(state.checkoutFleteMedio==='transferencia'?' active':'')+'" data-action="rf-flete-medio" data-m="transferencia">📲 Transferencia</button>'+
+            '</div>'+
+            '<div class="small muted">Va a gastos de Despachos, no sale en la cuenta de cobro. También lo puedes poner después, desde la factura, cuando te digan el precio del envío.</div>'+
+          '</div>' : '')+
         '<label>Así se verá la factura</label>'+
         '<div class="invoice-preview" id="rf-preview">'+esc(previewTexto)+'</div>'+
         '<div class="row" style="margin-top:12px;">'+
@@ -4237,6 +4338,18 @@ setPersistence(fbAuth, browserLocalPersistence).catch(function(){});
           '</button>';
         }).join('') : '<div class="empty">Aún no hay cotizaciones.</div>')+
         '<button class="btn btn-ghost btn-block" style="margin-top:12px;" data-action="cerrar-modal">Cerrar</button>';
+    } else if(state.modal.type==='flete'){
+      var vFl = ventaPorId(state.modal.ventaId) || {};
+      html = '<h3>🚚 Flete de la factura #'+esc(vFl.numero||'')+'</h3>'+
+        '<div class="small muted" style="margin-bottom:10px;">'+esc(vFl.clienteNombre||'')+' · '+fmtCOP(vFl.total)+'. El flete lo asume Casa LED: va a gastos de Despachos y no sale en la cuenta de cobro del cliente.</div>'+
+        '<div class="field"><label>Valor del flete</label><input id="flete-monto" type="text" inputmode="numeric" value="'+esc(state.modal.monto||'')+'" placeholder="Ej: 15000"></div>'+
+        '<div class="chips" style="margin-bottom:10px;">'+
+          '<button class="chip'+(state.modal.medio!=='transferencia'?' active':'')+'" data-action="flete-medio" data-m="efectivo">💵 Efectivo (sale de la caja)</button>'+
+          '<button class="chip'+(state.modal.medio==='transferencia'?' active':'')+'" data-action="flete-medio" data-m="transferencia">📲 Transferencia</button>'+
+        '</div>'+
+        '<button class="btn btn-primary btn-block" data-action="guardar-flete">Guardar flete</button>'+
+        (state.modal.existente ? '<button class="btn btn-ghost btn-block" style="margin-top:8px;" data-action="quitar-flete">Quitar flete</button>' : '')+
+        '<button class="btn btn-ghost btn-block" style="margin-top:8px;" data-action="cerrar-modal">Cancelar</button>';
     } else if(state.modal.type==='cierre-mes'){
       var cm = state.modal;
       if(cm.cargando){ html = '<h3>📊 Cierre por mes</h3><div class="empty" style="padding:24px;">Cargando todo el historial de facturas…</div><button class="btn btn-ghost btn-block" data-action="cerrar-modal">Cerrar</button>'; }
@@ -4315,7 +4428,8 @@ setPersistence(fbAuth, browserLocalPersistence).catch(function(){});
           (rm.efectivo!=null ?
             filaB('💵 En efectivo'+(rm.sinMedio?' <span class="muted">(incluye '+fmtCOP(rm.sinMedio)+' sin medio registrado)</span>':''), fmtCOP((rm.efectivo||0)+(rm.sinMedio||0)))+
             filaB('📲 Por transferencia', fmtCOP(rm.transferencia||0)) : '')+
-          filaB('Gastos de ruta', '− '+fmtCOP(rm.totalGastos), 'var(--red)')+
+          filaB('Gastos pagados en efectivo', '− '+fmtCOP(rm.gastosEfectivo != null ? rm.gastosEfectivo : rm.totalGastos), 'var(--red)')+
+          (rm.gastosTransferencia ? filaB('Gastos/fletes pagados por transferencia (no salen de la caja)', fmtCOP(rm.gastosTransferencia)) : '')+
           (rm.saldoFavor ? filaB('💰 Pagado con saldo a favor (garantías, no es plata)', fmtCOP(rm.saldoFavor)) : '')+
           (rm.base ? filaB('💰 Base para devueltas (se devuelve)', '+ '+fmtCOP(rm.base)) : '')+
           filaB('Efectivo a entregar', fmtCOP(rm.efectivoNeto), 'var(--green)', true)+
@@ -4363,6 +4477,8 @@ setPersistence(fbAuth, browserLocalPersistence).catch(function(){});
           (state.modal.pdf ? (tel?'2. ':'')+'Compartir factura PDF' : (state.modal.pdfError ? 'No se pudo crear el PDF' : 'Preparando PDF…'))+
         '</button>'+
         (mv.comprobantePartes ? '<button class="btn btn-ghost btn-block" style="margin-top:8px;" data-action="ver-comprobante" data-id="'+mv.id+'">🧾 Ver comprobante de pago</button>' : '')+
+        (esVentaDespachos(mv) ? (function(){ var fl = fleteDe(mv.id);
+          return '<button class="btn btn-ghost btn-block" style="margin-top:8px;" data-action="abrir-flete" data-id="'+mv.id+'">🚚 '+(fl ? 'Flete: '+fmtCOP(fl.monto)+' ('+(fl.medio==='transferencia'?'transferencia':'efectivo')+') · cambiar' : 'Poner valor del flete')+'</button>'; })() : '')+
         (function(){
           var vAct = state.ventas.find(function(x){ return x.id===mv.id; }) || mv;
           if(!vAct.abonos || !vAct.abonos.length) return '';
@@ -4918,6 +5034,24 @@ setPersistence(fbAuth, browserLocalPersistence).catch(function(){});
     else if(action==='filtro-deudor-ruta'){ state.deudorFiltroRuta = t.getAttribute('data-ruta'); render(); }
     else if(action==='toggle-movimientos'){ state.movAbierto = !state.movAbierto; render(); }
     else if(action==='filtro-hist-ruta'){ state.histRuta = t.getAttribute('data-ruta'); render(); }
+    else if(action==='rf-flete-medio'){ state.checkoutFleteMedio = t.getAttribute('data-m'); render({preservar:true}); }
+    else if(action==='abrir-flete'){
+      var vF = ventaPorId(id); if(!vF) return;
+      var exF = fleteDe(id);
+      if(exF && !state.isAdmin && exF.creadoPor !== state.auth.user.uid){ toast('Ese flete lo registró otra persona: pídele al administrador que lo cambie'); return; }
+      state.modal = { type:'flete', ventaId:id, existente:exF, monto: exF ? String(exF.monto) : '', medio: exF ? (exF.medio||'efectivo') : 'efectivo', anterior: (state.modal && state.modal.type==='factura-lista') ? state.modal : null };
+      render();
+    }
+    else if(action==='flete-medio' && state.modal && state.modal.type==='flete'){ state.modal.medio = t.getAttribute('data-m'); render({preservar:true}); }
+    else if((action==='guardar-flete' || action==='quitar-flete') && state.modal && state.modal.type==='flete'){
+      var mF = state.modal, vG = ventaPorId(mF.ventaId);
+      var montoF = action==='quitar-flete' ? 0 : Math.round(Number(String((document.getElementById('flete-monto')||{}).value||'').replace(/[^0-9]/g,''))||0);
+      if(action==='guardar-flete' && !(montoF > 0)){ toast('Escribe el valor del flete'); return; }
+      guardarFlete(vG, montoF, mF.medio || 'efectivo', mF.existente);
+      state.modal = mF.anterior || null; render();
+      toast(montoF ? 'Flete de '+fmtCOP(montoF)+' anotado en gastos de Despachos' : 'Flete quitado');
+    }
+    else if(action==='deud-ruta'){ state.deudRuta = t.getAttribute('data-ruta'); render({preservar:true}); }
     else if(action==='filtro-hist-mes'){ state.histMes = t.getAttribute('data-m'); render({preservar:true}); }
     else if(action==='abrir-cierre-mes' || action==='recargar-cierre'){
       state.modal = { type:'cierre-mes', cargando:true, anio: (state.modal && state.modal.anio) || String(new Date().getFullYear()) }; render();
@@ -4925,7 +5059,7 @@ setPersistence(fbAuth, browserLocalPersistence).catch(function(){});
     }
     else if(action==='cierre-anio' && state.modal && state.modal.type==='cierre-mes'){ state.modal.anio = t.getAttribute('data-a'); render(); }
     else if(action==='abrir-abono'){
-      var vAb = state.ventas.find(function(v){ return v.id===id; }); if(!vAb) return;
+      var vAb = ventaPorId(id); if(!vAb) return;
       state.modal = { type:'abono', venta:vAb, medio:'transferencia', monto:'', foto:null }; render();
     }
     else if(action==='abono-medio'){ state.modal.medio = t.getAttribute('data-medio'); render({preservar:true}); }
@@ -4970,7 +5104,7 @@ setPersistence(fbAuth, browserLocalPersistence).catch(function(){});
       })().then(function(src){ mCA.src = src; if(state.modal===mCA) render(); }).catch(function(){ mCA.error = true; if(state.modal===mCA) render(); });
     }
     else if(action==='marcar-pagado'){
-      var vMP = state.ventas.find(function(v){ return v.id===id; }); if(!vMP) return;
+      var vMP = ventaPorId(id); if(!vMP) return;
       var saldoMP = Number(vMP.saldo)||0;
       if(!confirm('¿Marcar pagada la factura #'+vMP.numero+' de '+(vMP.clienteNombre||'')+'?\n\nSe registra un pago de '+fmtCOP(saldoMP)+' por transferencia. Si fue en efectivo o quieres guardar la imagen, usa "Abonar".')) return;
       await db.doc('ventas/'+id).update({
@@ -5381,6 +5515,9 @@ setPersistence(fbAuth, browserLocalPersistence).catch(function(){});
     if(e.target.id==='aj-nota' && state.modal && state.modal.type==='ajuste-stock'){ state.modal.nota = e.target.value; return; }
     if(e.target.id==='ab-monto' && state.modal && state.modal.type==='abono'){ state.modal.monto = e.target.value; return; }
     if(e.target.id==='rf-comentarios'){ state.checkoutComentarios = e.target.value; return; }
+    if(e.target.id==='rf-flete'){ state.checkoutFlete = e.target.value; return; }
+    if(e.target.id==='flete-monto' && state.modal && state.modal.type==='flete'){ state.modal.monto = e.target.value; return; }
+    if(e.target.id==='deud-buscar'){ state.deudBuscar = e.target.value; render({preservar:true}); return; }
     if(e.target.id==='rf-transf'){
       state.checkoutTransf = Number(e.target.value)||0;
       var pagT = Number(e.target.getAttribute('data-pagado'))||0;
