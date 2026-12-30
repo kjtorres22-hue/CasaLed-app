@@ -324,7 +324,7 @@ setPersistence(fbAuth, browserLocalPersistence).catch(function(){});
     histFiltro:'todos',
     isAdmin:false,
     reordenando:false,
-    reportePeriodo:'mes',
+    reportePeriodo:'mes', reporteRuta:'todas', reporteMes:null, repHist:null, deudasListas:false,
     analisisIA:null,
     analisisLoading:false,
     checkoutPago:'contado',
@@ -596,6 +596,7 @@ setPersistence(fbAuth, browserLocalPersistence).catch(function(){});
     // todas las facturas que deben, aunque sean viejas (las últimas 300 no alcanzan para cobrar)
     unsub.push(onSnapshot(query(collection(fs, 'ventas'), where('saldo', '>', 0)), function(qs){
       state.deudas = qs.docs.map(function(d){ return Object.assign({ id:d.id }, d.data()); });
+      if(!(qs.metadata && qs.metadata.fromCache)) state.deudasListas = true;
       render({preservar:true});
     }, function(e){ console.error(e); }));
     db.collection('cotizaciones').orderBy('fecha','desc').limit(200).onSnapshot(function(snap){
@@ -675,7 +676,14 @@ setPersistence(fbAuth, browserLocalPersistence).catch(function(){});
   // (y al revés). Despachos no se inicia ni se cierra: hay una «salida» por mes, siempre abierta.
   function esJornadaDespachos(j){ return !!(j && (j.despachos || esRutaDespachos(j.rutaId))); }
   function rutaDespachos(){ return state.rutas.find(function(r){ return esRutaDespachos(r.id); }) || null; }
-  function mesDe(fecha){ var d = new Date(fecha); return isNaN(d) ? mesActual() : d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0'); }
+  // Mes (AAAA-MM) en la hora del teléfono: una factura del 31 a las 8 p. m. es de ese mes, no del siguiente
+  function mesDe(fecha){
+    var s = String(fecha||'');
+    if(!s) return mesActual();
+    if(/^\d{4}-\d{2}(-\d{2})?$/.test(s)) return s.slice(0,7);
+    var d = new Date(s);
+    return isNaN(d) ? s.slice(0,7) : d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0');
+  }
   function idDespachosMes(ym){ return 'despachos-'+ym; }
   function jornadaDespachosMes(ym){
     var r = rutaDespachos(); if(!r) return null;
@@ -1534,33 +1542,15 @@ setPersistence(fbAuth, browserLocalPersistence).catch(function(){});
 
   async function generarAnalisisIA(){
     if(!sampleApi){ toast('El análisis con IA no está disponible en esta sesión.'); return; }
-    var periodo = state.reportePeriodo || 'mes';
-    var etiquetasP = {mes:'este mes', anterior:'el mes anterior', todo:'todo el historial'};
-    var ventasF = state.ventas.filter(function(v){ return enRangoPeriodo(v.fecha, periodo); });
-    var totalVendido = ventasF.reduce(function(s,v){return s+(Number(v.total)||0);},0);
-    var porProducto = {}, porRuta = {};
-    ventasF.forEach(function(v){
-      (v.items||[]).forEach(function(it){
-        if(!porProducto[it.productoId]) porProducto[it.productoId] = {nombre:it.nombre, unidades:0, total:0};
-        porProducto[it.productoId].unidades += Number(it.cantidad)||0;
-        porProducto[it.productoId].total += Number(it.subtotal)||0;
-      });
-      var key = v.rutaId || '__sin_ruta__';
-      if(!porRuta[key]) porRuta[key] = {nombre:v.rutaNombre||'Sin ruta', total:0, pedidos:0};
-      porRuta[key].total += Number(v.total)||0;
-      porRuta[key].pedidos += 1;
-    });
-    var topProductos = Object.values(porProducto).sort(function(a,b){return b.unidades-a.unidades;}).slice(0,8);
-    var rutasOrd = Object.values(porRuta).sort(function(a,b){return b.total-a.total;});
-    var utilidadEstimada = 0;
-    ventasF.forEach(function(v){ (v.items||[]).forEach(function(it){ utilidadEstimada += (Number(it.subtotal)||0) - costoDeItem(it); }); });
+    var mesSelA = state.reporteMes || mesActual(), rutaSelA = state.reporteRuta || 'todas';
+    var dA = datosReporte(rutaSelA, mesSelA), rObjA = rutaSelA==='todas' ? null : rutaById(rutaSelA);
+    var etiquetaA = (rObjA ? 'la ruta '+rObjA.nombre : 'todas las rutas') + ' en ' + (mesSelA==='todo' ? 'todo el historial' : nombreMesCorto(mesSelA));
+    var ventasF = dA.ventasF, totalVendido = dA.totalVendido, topProductos = dA.topProductos, rutasOrd = dA.rutasOrd, utilidadEstimada = dA.utilidadBruta;
     var stockBajo = state.productos.filter(function(p){ return (Number(p.stock)||0)<=3; });
-    var gastosF2 = state.gastos.filter(function(g){ return enRangoPeriodo(g.fecha, periodo); });
-    var totalGastos2 = gastosF2.reduce(function(s,g){return s+(Number(g.monto)||0);},0);
-    var utilidadNeta2 = utilidadEstimada - totalGastos2;
+    var totalGastos2 = dA.totalGastos, utilidadNeta2 = dA.utilidadNeta;
 
     var prompt = 'Eres un asesor de negocio para Casa LED, una distribuidora mayorista de iluminación LED y accesorios para motos en Villavicencio, Colombia. '+
-      'Con estas cifras de '+etiquetasP[periodo]+', dame un análisis breve en español, en máximo 6-8 líneas, con: 1) un resumen de cómo va el negocio, 2) qué ruta o producto destaca o preocupa, 3) 2-3 recomendaciones prácticas y accionables. Sé directo, sin rodeos, sin tecnicismos contables complejos.\n\n'+
+      'Con estas cifras de '+etiquetaA+', dame un análisis breve en español, en máximo 6-8 líneas, con: 1) un resumen de cómo va el negocio, 2) qué ruta o producto destaca o preocupa, 3) 2-3 recomendaciones prácticas y accionables. Sé directo, sin rodeos, sin tecnicismos contables complejos.\n\n'+
       'Total vendido: '+fmtCOP(totalVendido)+'\n'+
       'Número de pedidos: '+ventasF.length+'\n'+
       'Utilidad estimada: '+fmtCOP(utilidadEstimada)+'\n'+
@@ -2380,7 +2370,6 @@ setPersistence(fbAuth, browserLocalPersistence).catch(function(){});
   }
   function celdaCsv(v){ var t = String(v==null?'':v); return /[;"\n]/.test(t) ? '"'+t.replace(/"/g,'""')+'"' : t; }
   function csvBytes(filas){ return new TextEncoder().encode('\ufeff' + filas.map(function(f){ return f.map(celdaCsv).join(';'); }).join('\r\n')); }
-  function mesDe(fechaStr){ return String(fechaStr||'').slice(0,7); }
   function mesActual(){ var d = new Date(); return d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0'); }
   // ---------- CIERRE POR MES (solo administrador) ----------
   // Lee TODAS las facturas y gastos (no solo las últimas 300) una vez al abrir, y arma por mes y por ruta:
@@ -3469,55 +3458,126 @@ setPersistence(fbAuth, browserLocalPersistence).catch(function(){});
       '<div class="card">'+comprasHtml+'</div>';
   }
 
+  // ---------- REPORTES por ruta y por mes ----------
+  // La app escucha en vivo solo las últimas 300 facturas y 300 gastos. Si ya hay más, se lee una vez todo el
+  // historial (y de nuevo cada 15 min) para que los meses viejos salgan completos; lo reciente sigue en vivo.
+  var LIMITE_VIVO = 300;
+  function necesitaHistReportes(){ return state.ventas.length >= LIMITE_VIVO || state.gastos.length >= LIMITE_VIVO; }
+  function cargarHistReportes(){
+    var prev = state.repHist || {};
+    var h = state.repHist = { cargando:true, ventas:prev.ventas||[], gastos:prev.gastos||[], hora:Date.now(), listo:!!prev.listo };
+    Promise.all([ db.collection('ventas').orderBy('fecha','desc').get(), db.collection('gastos').orderBy('fecha','desc').get() ]).then(function(r){
+      h.ventas = r[0].docs.map(function(d){ return Object.assign({ id:d.id }, d.data()); });
+      h.gastos = r[1].docs.map(function(d){ return Object.assign({ id:d.id }, d.data()); });
+      h.cargando = false; h.listo = true; h.error = false; h.hora = Date.now();
+      if(state.activeTab==='reportes') render({preservar:true});
+    }).catch(function(e){ console.error(e); h.cargando = false; h.error = true; if(state.activeTab==='reportes') render({preservar:true}); });
+  }
+  function unirConHistorial(vivos, hist){
+    if(vivos.length < LIMITE_VIVO || !hist || !hist.length) return vivos;
+    var ids = {}, corte = null;
+    vivos.forEach(function(v){ ids[v.id] = 1; var f = String(v.fecha||''); if(corte===null || f < corte) corte = f; });
+    // lo más nuevo que el corte y no está en vivo es porque se borró
+    return vivos.concat(hist.filter(function(x){ return !ids[x.id] && String(x.fecha||'') < corte; }));
+  }
+  function ventasParaReporte(){
+    var h = state.repHist || {};
+    var vivos = state.ventas, todas = unirConHistorial(vivos, h.ventas);
+    if(todas === vivos) return vivos;
+    var deu = {}; state.deudas.forEach(function(d){ deu[d.id] = d; });
+    var vivosId = {}; vivos.forEach(function(v){ vivosId[v.id] = 1; });
+    return todas.map(function(v){
+      if(vivosId[v.id]) return v;
+      if(deu[v.id]) return deu[v.id];                                   // abonos recientes a facturas viejas
+      if(state.deudasListas && Number(v.saldo) > 0) return Object.assign({}, v, { saldo:0 });   // ya la pagaron
+      return v;
+    });
+  }
+  function gastosParaReporte(){ return unirConHistorial(state.gastos, (state.repHist||{}).gastos); }
+  function rutaDeGasto(g){
+    if(g.rutaId) return g.rutaId;
+    var j = g.jornadaId && state.jornadas.find(function(x){ return x.id===g.jornadaId; });
+    if(j && j.rutaId) return j.rutaId;
+    if(g.jornadaId && String(g.jornadaId).indexOf('despachos-')===0){ var rd = rutaDespachos(); return rd ? rd.id : ''; }
+    return '';
+  }
+  function mayuscula(t){ t = String(t||''); return t.charAt(0).toUpperCase() + t.slice(1); }
+  function nombreMesCorto(ym){ return mayuscula(String(nombreMes(ym)).replace(' de ', ' ')); }
+  function datosReporte(rutaSel, mesSel){
+    var enMes = function(f){ return mesSel==='todo' || mesDe(f)===mesSel; };
+    var ventasF = ventasParaReporte().filter(function(v){ return enMes(v.fecha) && (rutaSel==='todas' || (v.rutaId||'')===rutaSel); });
+    var gastosF = gastosParaReporte().filter(function(g){ return enMes(g.fecha) && (rutaSel==='todas' || rutaDeGasto(g)===rutaSel); });
+    var d = { ventasF:ventasF, gastosF:gastosF, totalVendido:0, unidades:0, utilidadBruta:0, totalGastos:0, deben:0, porProducto:{}, porRuta:{} };
+    ventasF.forEach(function(v){
+      d.totalVendido += Number(v.total)||0;
+      d.deben += Math.max(0, Number(v.saldo)||0);
+      (v.items||[]).forEach(function(it){
+        d.unidades += Number(it.cantidad)||0;
+        d.utilidadBruta += (Number(it.subtotal)||0) - costoDeItem(it);
+        var P = d.porProducto[it.productoId] || (d.porProducto[it.productoId] = {nombre:it.nombre, unidades:0, total:0});
+        P.unidades += Number(it.cantidad)||0; P.total += Number(it.subtotal)||0;
+      });
+      var key = v.rutaId || '__sin_ruta__', r = v.rutaId && rutaById(v.rutaId);
+      var R = d.porRuta[key] || (d.porRuta[key] = {nombre:r ? r.nombre : (v.rutaNombre||'Sin ruta'), total:0, pedidos:0});
+      R.total += Number(v.total)||0; R.pedidos += 1;
+    });
+    gastosF.forEach(function(g){ d.totalGastos += Number(g.monto)||0; });
+    d.utilidadNeta = d.utilidadBruta - d.totalGastos;
+    d.topProductos = Object.keys(d.porProducto).map(function(k){ return Object.assign({id:k}, d.porProducto[k]); }).sort(function(a,b){ return b.unidades - a.unidades; }).slice(0,8);
+    d.rutasOrd = Object.keys(d.porRuta).map(function(k){ return Object.assign({id:k}, d.porRuta[k]); }).sort(function(a,b){ return b.total - a.total; });
+    return d;
+  }
+  function mesesReporte(){
+    var m = {}; m[mesActual()] = 1;
+    ventasParaReporte().forEach(function(v){ m[mesDe(v.fecha)] = 1; });
+    gastosParaReporte().forEach(function(g){ m[mesDe(g.fecha)] = 1; });
+    return Object.keys(m).filter(function(x){ return /^\d{4}-\d{2}$/.test(x); }).sort().reverse();
+  }
+
   function renderReportes(){
     if(!state.isAdmin){
       return '<div class="empty"><span class="bigdot"></span><br>Los reportes de ventas y utilidad son solo para el administrador.<br><br>'+
         '</div>';
     }
-    var periodo = state.reportePeriodo || 'mes';
-    var etiquetasP = {mes:'Este mes', anterior:'Mes anterior', todo:'Todo'};
-    var chips = '<div class="chips">' + ['mes','anterior','todo'].map(function(p){
-      return '<button class="chip'+(periodo===p?' active':'')+'" data-action="filtro-periodo" data-p="'+p+'">'+etiquetasP[p]+'</button>';
-    }).join('') + '</div>';
+    if(necesitaHistReportes() && (!state.repHist || (!state.repHist.cargando && Date.now() - state.repHist.hora > 15*60000))){
+      state.repHist = { cargando:true, ventas:(state.repHist||{}).ventas||[], gastos:(state.repHist||{}).gastos||[], hora:Date.now() };
+      setTimeout(cargarHistReportes, 0);
+    }
+    var meses = mesesReporte();
+    var mesSel = state.reporteMes || mesActual();
+    if(mesSel!=='todo' && meses.indexOf(mesSel) < 0) mesSel = mesActual();
+    var rutaSel = state.reporteRuta || 'todas';
+    if(rutaSel!=='todas' && !rutaById(rutaSel)) rutaSel = 'todas';
+    var rutaObj = rutaSel==='todas' ? null : rutaById(rutaSel);
+    var selStyle = 'flex:1;min-width:0;padding:12px;border-radius:12px;font-size:16px;';
+    var chips = '<div class="row" style="gap:8px;margin-bottom:10px;">'+
+      '<select id="rep-ruta" style="'+selStyle+'">'+
+        '<option value="todas"'+(rutaSel==='todas'?' selected':'')+'>Todas las rutas</option>'+
+        state.rutas.map(function(r){ return '<option value="'+esc(r.id)+'"'+(rutaSel===r.id?' selected':'')+'>'+esc(r.nombre)+'</option>'; }).join('')+
+      '</select>'+
+      '<select id="rep-mes" style="'+selStyle+'">'+
+        meses.map(function(ym){ return '<option value="'+ym+'"'+(mesSel===ym?' selected':'')+'>'+esc(nombreMesCorto(ym))+'</option>'; }).join('')+
+        '<option value="todo"'+(mesSel==='todo'?' selected':'')+'>Todo el historial</option>'+
+      '</select>'+
+    '</div>';
+    var h = state.repHist;
+    if(necesitaHistReportes() && h && !h.listo) chips += '<div class="small muted" style="margin:-4px 0 10px;">'+(h.error ? '⚠️ No se pudieron cargar los meses anteriores. Revisa la conexión.' : 'Cargando meses anteriores…')+'</div>';
 
-    var ventasF = state.ventas.filter(function(v){ return enRangoPeriodo(v.fecha, periodo); });
-    var totalVendido = ventasF.reduce(function(s,v){return s+(Number(v.total)||0);},0);
-    var unidadesVendidas = 0;
-    var porProducto = {};
-    var porRuta = {};
-    ventasF.forEach(function(v){
-      (v.items||[]).forEach(function(it){
-        unidadesVendidas += Number(it.cantidad)||0;
-        if(!porProducto[it.productoId]) porProducto[it.productoId] = {nombre:it.nombre, unidades:0, total:0};
-        porProducto[it.productoId].unidades += Number(it.cantidad)||0;
-        porProducto[it.productoId].total += Number(it.subtotal)||0;
-      });
-      var key = v.rutaId || '__sin_ruta__';
-      if(!porRuta[key]) porRuta[key] = {nombre:v.rutaNombre||'Sin ruta', total:0, pedidos:0};
-      porRuta[key].total += Number(v.total)||0;
-      porRuta[key].pedidos += 1;
-    });
-    var utilidadEstimada = 0;
-    ventasF.forEach(function(v){ (v.items||[]).forEach(function(it){ utilidadEstimada += (Number(it.subtotal)||0) - costoDeItem(it); }); });
-    var gastosF = state.gastos.filter(function(g){ return enRangoPeriodo(g.fecha, periodo); });
-    var totalGastos = gastosF.reduce(function(s,g){return s+(Number(g.monto)||0);},0);
-    var utilidadNeta = utilidadEstimada - totalGastos;
-    var topProductos = Object.keys(porProducto).map(function(pid){
-      return Object.assign({id:pid}, porProducto[pid]);
-    }).sort(function(a,b){ return b.unidades - a.unidades; }).slice(0,8);
-    var rutasOrd = Object.keys(porRuta).map(function(k){
-      return Object.assign({id:k}, porRuta[k]);
-    }).sort(function(a,b){ return b.total - a.total; });
+    var d = datosReporte(rutaSel, mesSel);
+    var ventasF = d.ventasF, totalVendido = d.totalVendido, unidadesVendidas = d.unidades, utilidadEstimada = d.utilidadBruta;
+    var totalGastos = d.totalGastos, utilidadNeta = d.utilidadNeta, topProductos = d.topProductos, rutasOrd = d.rutasOrd;
     var maxRuta = rutasOrd.length ? rutasOrd[0].total : 0;
     var maxProd = topProductos.length ? topProductos[0].unidades : 0;
+    var titulo = (rutaObj ? rutaObj.nombre : 'Todas las rutas') + ' · ' + (mesSel==='todo' ? 'todo el historial' : nombreMesCorto(mesSel));
 
-    var kpis = '<div class="kpi-grid">'+
-      '<div class="kpi"><div class="num mono">'+fmtCOP(totalVendido)+'</div><div class="lbl">Vendido ('+etiquetasP[periodo].toLowerCase()+')</div></div>'+
+    var kpis = '<div class="small muted" style="margin-bottom:8px;font-weight:600;">'+esc(titulo)+'</div><div class="kpi-grid">'+
+      '<div class="kpi"><div class="num mono">'+fmtCOP(totalVendido)+'</div><div class="lbl">Vendido</div></div>'+
       '<div class="kpi"><div class="num mono">'+ventasF.length+'</div><div class="lbl">Pedidos</div></div>'+
       '<div class="kpi"><div class="num mono">'+unidadesVendidas+'</div><div class="lbl">Unidades vendidas</div></div>'+
       '<div class="kpi"><div class="num mono" style="color:var(--green)">'+fmtCOP(utilidadEstimada)+'</div><div class="lbl">Utilidad bruta</div></div>'+
-      '<div class="kpi"><div class="num mono" style="color:var(--red)">'+fmtCOP(totalGastos)+'</div><div class="lbl">Gastos de ruta</div></div>'+
+      '<div class="kpi"><div class="num mono" style="color:var(--red)">'+fmtCOP(totalGastos)+'</div><div class="lbl">'+(rutaObj && esRutaDespachos(rutaObj.id) ? 'Gastos y fletes' : 'Gastos de ruta')+'</div></div>'+
       '<div class="kpi"><div class="num mono" style="color:'+(utilidadNeta>=0?'var(--green)':'var(--red)')+'">'+fmtCOP(utilidadNeta)+'</div><div class="lbl">Utilidad neta</div></div>'+
+      '<div class="kpi" style="grid-column:1 / -1;"><div class="num mono" style="color:'+(d.deben>0?'var(--red)':'var(--green)')+'">'+fmtCOP(d.deben)+'</div><div class="lbl">Deben (cartera de '+(mesSel==='todo' ? 'todas estas facturas' : 'las facturas de este mes')+')</div></div>'+
       '</div>';
 
     var rutasHtml = rutasOrd.length ? rutasOrd.map(function(r){
@@ -3546,7 +3606,7 @@ setPersistence(fbAuth, browserLocalPersistence).catch(function(){});
     }
 
     return chips + kpis +
-      '<h2 class="section-title">Ventas por ruta</h2><div class="card">'+rutasHtml+'</div>'+
+      (rutaSel==='todas' ? '<h2 class="section-title">Ventas por ruta</h2><div class="card">'+rutasHtml+'</div>' : '')+
       '<h2 class="section-title">Productos más vendidos</h2><div class="card">'+prodHtml+'</div>'+
       iaHtml +
       '<div class="small muted" style="margin-top:14px;">La utilidad usa lo que realmente se cobró en cada factura menos el costo de compra de las unidades que salieron (salen primero las más antiguas, cada una con su precio de compra). Las facturas hechas antes de este cambio usan el costo actual del producto.</div>'+
@@ -5547,6 +5607,8 @@ setPersistence(fbAuth, browserLocalPersistence).catch(function(){});
   });
 
   document.addEventListener('change', async function(e){
+    if(e.target.id==='rep-ruta'){ state.reporteRuta = e.target.value; state.analisisIA = null; render({preservar:true}); return; }
+    if(e.target.id==='rep-mes'){ state.reporteMes = e.target.value; state.analisisIA = null; render({preservar:true}); return; }
     if(e.target.id==='pd-prov' && state.pedido){ state.pedido.prov = e.target.value; render({preservar:true}); return; }
     // cantidad escrita a mano en el recuadro entre − y +
     if(e.target.classList && e.target.classList.contains('qty-input')){
