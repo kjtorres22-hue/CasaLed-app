@@ -344,7 +344,7 @@ setPersistence(fbAuth, browserLocalPersistence).catch(function(){});
     editandoVenta: null
   };
   var unsub = [];
-  var ADMIN_ACTIONS = ['abrir-nuevo-producto','abrir-editar-producto','abrir-entrada','eliminar-producto','guardar-empresa','trigger-bulk-fotos','mover-arriba','mover-abajo','toggle-reordenar','cambiar-rol','importar-datos','crear-ruta','eliminar-ruta','guardar-numeracion','editar-factura','eliminar-factura','editar-gasto','abrir-incluir-facturas','incluir-facturas','exportar-ventas','exportar-compras','nueva-compra','editar-compra','adjuntar-compra','ver-compra','guardar-compra','eliminar-compra','agregar-factura-compra','pegar-compra-portapapeles','elegir-archivo-compra','aplicar-compra','compra-solo-archivar','leer-rut','marcar-pagado','abrir-cobros','abrir-pedido','cerrar-pedido','limpiar-pedido','generar-pedido','eliminar-encargo','abrir-valor-inventario','exportar-valor-inventario','abrir-ajuste','guardar-ajuste','guardar-clave-ia','quitar-clave-ia','guardar-clave-or','quitar-clave-or','pd-ruta','pd-sugerir','ver-proveedor','editar-proveedor','guardar-proveedor','pedido-proveedor','leer-compra-ia','rc-dup','pedir-faltantes','eliminar-cotizacion'];
+  var ADMIN_ACTIONS = ['abrir-nuevo-producto','abrir-editar-producto','abrir-entrada','eliminar-producto','guardar-empresa','trigger-bulk-fotos','mover-arriba','mover-abajo','toggle-reordenar','cambiar-rol','importar-datos','crear-ruta','eliminar-ruta','guardar-numeracion','editar-factura','eliminar-factura','editar-gasto','abrir-incluir-facturas','incluir-facturas','exportar-ventas','exportar-compras','nueva-compra','editar-compra','adjuntar-compra','ver-compra','guardar-compra','eliminar-compra','agregar-factura-compra','pegar-compra-portapapeles','elegir-archivo-compra','aplicar-compra','compra-solo-archivar','leer-rut','marcar-pagado','abrir-cobros','abrir-pedido','cerrar-pedido','limpiar-pedido','generar-pedido','eliminar-encargo','abrir-valor-inventario','exportar-valor-inventario','abrir-ajuste','guardar-ajuste','guardar-clave-ia','quitar-clave-ia','guardar-clave-or','quitar-clave-or','pd-ruta','pd-sugerir','ver-proveedor','editar-proveedor','guardar-proveedor','pedido-proveedor','leer-compra-ia','rc-dup','abrir-cierre-mes','recargar-cierre','cierre-anio','pedir-faltantes','eliminar-cotizacion'];
   var sampleApi = null; // el análisis con IA solo existía dentro de Claude
 
   function mensajeError(err){
@@ -2282,6 +2282,42 @@ setPersistence(fbAuth, browserLocalPersistence).catch(function(){});
   function csvBytes(filas){ return new TextEncoder().encode('\ufeff' + filas.map(function(f){ return f.map(celdaCsv).join(';'); }).join('\r\n')); }
   function mesDe(fechaStr){ return String(fechaStr||'').slice(0,7); }
   function mesActual(){ var d = new Date(); return d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0'); }
+  // ---------- CIERRE POR MES (solo administrador) ----------
+  // Lee TODAS las facturas y gastos (no solo las últimas 300) una vez al abrir, y arma por mes y por ruta:
+  // facturado, ganancia (ventas − costo de la mercancía − gastos de ruta) y lo que quedó debiendo la gente.
+  async function cargarCierreMes(){
+    var m = state.modal;
+    try{
+      var r = await Promise.all([ db.collection('ventas').orderBy('fecha','desc').get(), db.collection('gastos').orderBy('fecha','desc').get() ]);
+      m.ventas = r[0].docs.map(function(d){ return Object.assign({ id:d.id }, d.data()); });
+      m.gastos = r[1].docs.map(function(d){ return Object.assign({ id:d.id }, d.data()); });
+      m.cargando = false; m.error = null;
+    }catch(e){ console.error(e); m.cargando = false; m.error = 'No se pudo cargar el historial. Revisa tu conexión.'; }
+    if(state.modal === m) render();
+  }
+  function cierrePorMes(ventas, gastos){
+    var meses = {};
+    var nombreRutaDe = function(rid, nom){ var r = rid && rutaById(rid); return r ? r.nombre : (nom || 'Sin ruta'); };
+    var fila = function(ym, rid, nom){
+      var M = meses[ym] || (meses[ym] = { ym:ym, rutas:{}, tot:{ facturado:0, costo:0, gastos:0, debe:0, facturas:0, salidas:{} } });
+      var k = rid || '__sin__';
+      return M.rutas[k] || (M.rutas[k] = { nombre:nombreRutaDe(rid, nom), facturado:0, costo:0, gastos:0, debe:0, facturas:0, salidas:{} });
+    };
+    ventas.forEach(function(v){
+      var ym = mesDe(v.fecha), R = fila(ym, v.rutaId, v.rutaNombre), T = meses[ym].tot;
+      var t = Number(v.total)||0, c = (v.items||[]).reduce(function(a, it){ return a + costoDeItem(it); }, 0), d = Number(v.saldo)||0;
+      [R, T].forEach(function(x){ x.facturado += t; x.costo += c; x.debe += d; x.facturas++; if(v.jornadaId) x.salidas[v.jornadaId] = 1; });
+    });
+    gastos.forEach(function(g){
+      var ym = mesDe(g.fecha), R = fila(ym, g.rutaId, g.rutaNombre), T = meses[ym].tot, mto = Number(g.monto)||0;
+      R.gastos += mto; T.gastos += mto;
+    });
+    return Object.keys(meses).sort().reverse().map(function(ym){
+      var M = meses[ym];
+      M.lista = Object.keys(M.rutas).map(function(k){ return M.rutas[k]; }).sort(function(a,b){ return b.facturado - a.facturado; });
+      return M;
+    });
+  }
   function nombreMes(ym){ try{ var p = ym.split('-'); return new Date(Number(p[0]), Number(p[1])-1, 1).toLocaleDateString('es-CO',{month:'long', year:'numeric'}); }catch(e){ return ym; } }
   function fechaLocalISO(iso){ var d = new Date(iso); return d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')+'-'+String(d.getDate()).padStart(2,'0'); }
   async function paqueteVentasMes(ym){
@@ -3521,11 +3557,21 @@ setPersistence(fbAuth, browserLocalPersistence).catch(function(){});
       (hayHuerfanos ? '<button class="chip'+(hr==='__sin__'?' active':'')+'" data-action="filtro-hist-ruta" data-ruta="__sin__">Sin ruta</button>' : '') +
       '</div>';
 
-    var ventasRuta = state.ventas.filter(function(v){ return enRuta(v.rutaId); });
-    var gastosRuta = state.gastos.filter(function(g){ return enRuta(g.rutaId); });
-    var jornadasRuta = state.jornadas.filter(function(j){ return enRuta(j.rutaId) && j.estado!=='fusionada'; });
+    var ventasTodasRuta = state.ventas.filter(function(v){ return enRuta(v.rutaId); });
+    // cada mes por separado: no se suman las salidas de meses distintos
+    var mesH = state.histMes || mesActual();
+    var mesesRuta = {}; mesesRuta[mesActual()] = 1;
+    ventasTodasRuta.forEach(function(v){ mesesRuta[mesDe(v.fecha)] = 1; });
+    var listaMesesH = Object.keys(mesesRuta).sort().reverse();
+    var enMes = function(f){ return mesH==='todos' || mesDe(f)===mesH; };
+    var mesChips = '<div class="chips" style="margin-top:-4px;">'+listaMesesH.slice(0, 12).map(function(ym){
+        return '<button class="chip'+(mesH===ym?' active':'')+'" data-action="filtro-hist-mes" data-m="'+ym+'">'+esc(nombreMes(ym))+'</button>';
+      }).join('')+'</div>';
+    var ventasRuta = ventasTodasRuta.filter(function(v){ return enMes(v.fecha); });
+    var gastosRuta = state.gastos.filter(function(g){ return enRuta(g.rutaId) && enMes(g.fecha); });
+    var jornadasRuta = state.jornadas.filter(function(j){ return enRuta(j.rutaId) && j.estado!=='fusionada' && (j.mes ? (mesH==='todos' || j.mes===mesH) : enMes(j.iniciadaEn)); });
 
-    var deudores = ventasRuta.filter(function(v){ return v.tipoPago==='credito' && (Number(v.saldo)||0) > 0; });
+    var deudores = ventasTodasRuta.filter(function(v){ return v.tipoPago==='credito' && (Number(v.saldo)||0) > 0; });
     var totalDeuda = deudores.reduce(function(s,v){return s+(Number(v.saldo)||0);},0);
     var deudoresHtml = deudores.length ? deudores.map(function(v){
       return '<div class="list-item"><div class="row between">'+
@@ -3551,7 +3597,7 @@ setPersistence(fbAuth, browserLocalPersistence).catch(function(){});
           '<button class="btn btn-sm btn-ghost" data-action="ver-factura" data-id="'+v.id+'">Enviar</button>'+
         '</div>'+
       '</div></div>';
-    }).join('') : '<div class="empty" style="padding:16px;">No hay facturas en esta ruta.</div>';
+    }).join('') : '<div class="empty" style="padding:16px;">No hay facturas en esta ruta en '+esc(nombreMes(mesH))+'.</div>';
 
     var totalGastosF = gastosRuta.reduce(function(s,g){return s+(Number(g.monto)||0);},0);
     var gastosHistHtml = gastosRuta.length ? gastosRuta.map(function(g){
@@ -3564,7 +3610,7 @@ setPersistence(fbAuth, browserLocalPersistence).catch(function(){});
           ((state.isAdmin || (state.auth.user && g.creadoPor===state.auth.user.uid)) ? '<button class="btn btn-sm btn-ghost" data-action="eliminar-gasto" data-id="'+g.id+'">✕</button>' : '')+
         '</div>'+
       '</div></div>';
-    }).join('') : '<div class="empty" style="padding:16px;">No hay gastos en esta ruta.</div>';
+    }).join('') : '<div class="empty" style="padding:16px;">No hay gastos en esta ruta en '+esc(nombreMes(mesH))+'.</div>';
 
     var jornadasHtml = jornadasRuta.length ? jornadasRuta.slice(0, 15).map(function(j){
       var tot = j.estado==='cerrada' && j.resumen ? j.resumen.totalVendido : resumenJornada(j).totalVendido;
@@ -3578,14 +3624,15 @@ setPersistence(fbAuth, browserLocalPersistence).catch(function(){});
           (j.estado==='abierta' && !esD ? '<button class="btn btn-sm btn-danger" data-action="cerrar-ruta-de" data-id="'+j.id+'">Cerrar</button>' : '')+
         '</div>'+
       '</div></div>';
-    }).join('') : '<div class="empty" style="padding:16px;">Esta ruta no se ha iniciado todavía.</div>';
+    }).join('') : '<div class="empty" style="padding:16px;">No hubo salidas a esta ruta en '+esc(nombreMes(mesH))+'.</div>';
 
     var totalVendidoRuta = ventasRuta.reduce(function(s,v){ return s+(Number(v.total)||0); },0);
 
-    return rutaChips+
+    return (state.isAdmin ? '<button class="btn btn-primary btn-block" style="margin-bottom:12px;" data-action="abrir-cierre-mes">📊 Cierre por mes (todas las rutas)</button>' : '')+
+      rutaChips+mesChips+
       '<div class="kpi-grid">'+
-        '<div class="kpi"><div class="num mono">'+fmtCOP(totalVendidoRuta)+'</div><div class="lbl">Facturado · '+ventasRuta.length+' factura(s)</div></div>'+
-        '<div class="kpi"><div class="num mono" style="color:var(--red)">'+fmtCOP(totalDeuda)+'</div><div class="lbl">Deben en '+esc(nombreRutaHist)+'</div></div>'+
+        '<div class="kpi"><div class="num mono">'+fmtCOP(totalVendidoRuta)+'</div><div class="lbl">Facturado en '+esc(nombreMes(mesH))+' · '+ventasRuta.length+' factura(s)</div></div>'+
+        '<div class="kpi"><div class="num mono" style="color:var(--red)">'+fmtCOP(totalDeuda)+'</div><div class="lbl">Deben en '+esc(nombreRutaHist)+' (todos los meses)</div></div>'+
       '</div>'+
       '<h2 class="section-title">Salidas a ruta</h2><div class="card">'+jornadasHtml+'</div>'+
       '<div class="row between" style="margin:18px 0 10px;"><h2 class="section-title" style="margin:0;">Deudores</h2>'+
@@ -3593,7 +3640,7 @@ setPersistence(fbAuth, browserLocalPersistence).catch(function(){});
       '<div class="card">'+deudoresHtml+'</div>'+
       (function(){
         // Créditos ya pagados, con cada pago y su imagen
-        var pagadas = ventasRuta.filter(function(v){ return v.tipoPago==='credito' && !((Number(v.saldo)||0) > 0); })
+        var pagadas = ventasTodasRuta.filter(function(v){ return v.tipoPago==='credito' && !((Number(v.saldo)||0) > 0); })
           .map(function(v){ var ult = (v.abonos||[]).reduce(function(m,a){ return String(a.fecha) > m ? String(a.fecha) : m; }, String(v.fecha)); return { v:v, ult:ult }; })
           .sort(function(a,b){ return b.ult.localeCompare(a.ult); });
         var htmlP = pagadas.length ? pagadas.slice(0, 60).map(function(x){
@@ -4190,6 +4237,49 @@ setPersistence(fbAuth, browserLocalPersistence).catch(function(){});
           '</button>';
         }).join('') : '<div class="empty">Aún no hay cotizaciones.</div>')+
         '<button class="btn btn-ghost btn-block" style="margin-top:12px;" data-action="cerrar-modal">Cerrar</button>';
+    } else if(state.modal.type==='cierre-mes'){
+      var cm = state.modal;
+      if(cm.cargando){ html = '<h3>📊 Cierre por mes</h3><div class="empty" style="padding:24px;">Cargando todo el historial de facturas…</div><button class="btn btn-ghost btn-block" data-action="cerrar-modal">Cerrar</button>'; }
+      else if(cm.error){ html = '<h3>📊 Cierre por mes</h3><div class="empty" style="padding:24px;">'+esc(cm.error)+'</div><button class="btn btn-primary btn-block" data-action="recargar-cierre">Reintentar</button><button class="btn btn-ghost btn-block" style="margin-top:8px;" data-action="cerrar-modal">Cerrar</button>'; }
+      else {
+        var mesesC = cierrePorMes(cm.ventas, cm.gastos);
+        var anios = {}; mesesC.forEach(function(M){ anios[M.ym.slice(0,4)] = 1; });
+        var listaAnios = Object.keys(anios).sort().reverse();
+        if(listaAnios.length && listaAnios.indexOf(cm.anio) === -1) cm.anio = listaAnios[0];
+        var delAnio = mesesC.filter(function(M){ return M.ym.slice(0,4) === cm.anio; });
+        var gan = function(x){ return x.facturado - x.costo - x.gastos; };
+        var nSal = function(x){ return Object.keys(x.salidas).length; };
+        var colorG = function(v){ return v >= 0 ? 'var(--green)' : 'var(--red)'; };
+        var totAnio = delAnio.reduce(function(a, M){ a.facturado += M.tot.facturado; a.costo += M.tot.costo; a.gastos += M.tot.gastos; a.debe += M.tot.debe; a.facturas += M.tot.facturas; return a; }, { facturado:0, costo:0, gastos:0, debe:0, facturas:0 });
+        html = '<h3>📊 Cierre por mes</h3>'+
+          '<div class="small muted" style="margin-bottom:8px;">Cada mes y cada ruta por separado. <strong>Ganancia</strong> = lo facturado − lo que te costó la mercancía − los gastos de ruta. <strong>Deben</strong> = lo que todavía no han pagado de las facturas de ese mes.</div>'+
+          (listaAnios.length > 1 ? '<div class="chips">'+listaAnios.map(function(a){ return '<button class="chip'+(a===cm.anio?' active':'')+'" data-action="cierre-anio" data-a="'+a+'">'+a+'</button>'; }).join('')+'</div>' : '')+
+          (delAnio.length ? '<div class="card" style="border-color:var(--blue);padding:10px 12px;">'+
+            '<div class="product-name">Año '+esc(cm.anio)+'</div>'+
+            '<div class="row between small"><span>Facturado · '+totAnio.facturas+' facturas</span><strong class="mono">'+fmtCOP(totAnio.facturado)+'</strong></div>'+
+            '<div class="row between small"><span>Ganancia</span><strong class="mono" style="color:'+colorG(gan(totAnio))+';">'+fmtCOP(gan(totAnio))+'</strong></div>'+
+            '<div class="row between small"><span>Deben</span><strong class="mono" style="color:var(--red);">'+fmtCOP(totAnio.debe)+'</strong></div>'+
+          '</div>' : '<div class="empty">Todavía no hay facturas.</div>')+
+          delAnio.map(function(M){
+            return '<div class="card" style="padding:10px 12px;">'+
+              '<div class="row between" style="margin-bottom:6px;"><span class="product-name" style="text-transform:capitalize;">'+esc(nombreMes(M.ym))+(M.ym===mesActual()?' <span class="badge badge-entrada">en curso</span>':'')+'</span></div>'+
+              M.lista.map(function(R){
+                return '<div style="padding:6px 0;border-top:1px solid var(--border);">'+
+                  '<div class="row between"><strong>'+esc(R.nombre)+'</strong><span class="mono" style="font-weight:700;">'+fmtCOP(R.facturado)+'</span></div>'+
+                  '<div class="row between small"><span class="muted">'+R.facturas+' factura(s)'+(nSal(R)?' · '+nSal(R)+' salida(s)':'')+(R.gastos?' · gastos '+fmtCOP(R.gastos):'')+'</span>'+
+                    '<span>Ganancia <strong class="mono" style="color:'+colorG(gan(R))+';">'+fmtCOP(gan(R))+'</strong></span></div>'+
+                  (R.debe ? '<div class="small" style="text-align:right;">Deben <strong class="mono" style="color:var(--red);">'+fmtCOP(R.debe)+'</strong></div>' : '')+
+                '</div>';
+              }).join('')+
+              '<div style="padding:8px 0 0;border-top:2px solid var(--border);margin-top:2px;">'+
+                '<div class="row between"><strong>Total del mes</strong><strong class="mono">'+fmtCOP(M.tot.facturado)+'</strong></div>'+
+                '<div class="row between small"><span class="muted">Ganancia</span><strong class="mono" style="color:'+colorG(gan(M.tot))+';">'+fmtCOP(gan(M.tot))+'</strong></div>'+
+                (M.tot.debe ? '<div class="row between small"><span class="muted">Deben</span><strong class="mono" style="color:var(--red);">'+fmtCOP(M.tot.debe)+'</strong></div>' : '')+
+              '</div>'+
+            '</div>';
+          }).join('')+
+          '<div class="row" style="gap:8px;margin-top:8px;"><button class="btn btn-ghost" style="flex:1" data-action="recargar-cierre">↻ Actualizar</button><button class="btn btn-ghost" style="flex:1" data-action="cerrar-modal">Cerrar</button></div>';
+      }
     } else if(state.modal.type==='confirmar-cierre'){
       var jx = state.jornadas.find(function(j){ return j.id===state.modal.jornadaId; }) || {};
       var rx = resumenJornada(jx);
@@ -4828,6 +4918,12 @@ setPersistence(fbAuth, browserLocalPersistence).catch(function(){});
     else if(action==='filtro-deudor-ruta'){ state.deudorFiltroRuta = t.getAttribute('data-ruta'); render(); }
     else if(action==='toggle-movimientos'){ state.movAbierto = !state.movAbierto; render(); }
     else if(action==='filtro-hist-ruta'){ state.histRuta = t.getAttribute('data-ruta'); render(); }
+    else if(action==='filtro-hist-mes'){ state.histMes = t.getAttribute('data-m'); render({preservar:true}); }
+    else if(action==='abrir-cierre-mes' || action==='recargar-cierre'){
+      state.modal = { type:'cierre-mes', cargando:true, anio: (state.modal && state.modal.anio) || String(new Date().getFullYear()) }; render();
+      cargarCierreMes();
+    }
+    else if(action==='cierre-anio' && state.modal && state.modal.type==='cierre-mes'){ state.modal.anio = t.getAttribute('data-a'); render(); }
     else if(action==='abrir-abono'){
       var vAb = state.ventas.find(function(v){ return v.id===id; }); if(!vAb) return;
       state.modal = { type:'abono', venta:vAb, medio:'transferencia', monto:'', foto:null }; render();
